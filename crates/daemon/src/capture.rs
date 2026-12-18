@@ -17,7 +17,7 @@
 
 use std::ffi::CStr;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -36,9 +36,7 @@ use crate::portal;
 const DRM_FORMAT_MOD_INVALID: i64 = 0x00ff_ffff_ffff_ffffu64 as i64;
 
 /// How many stages of the mip chain to expose as debug thumbnails, and how
-/// large each one gets (long edge, aspect-preserved) — both only matter when
-/// a capture was started with [`LiveScreenCapture::start_debug`].
-const DEBUG_THUMB_COUNT: u32 = 5;
+/// large each one gets (long edge, aspect-preserved).
 const DEBUG_THUMB_MAX_DIM: u32 = 160;
 
 /// A running capture session. Dropping this has no effect on the background
@@ -46,39 +44,33 @@ const DEBUG_THUMB_MAX_DIM: u32 = 160;
 /// only exists to hand out [`content_luma`](Self::content_luma) reads.
 pub struct LiveScreenCapture {
     luma: Arc<AtomicU64>,
-    debug: Option<Arc<Mutex<Vec<GrayThumb>>>>,
+    debug_thumbs: Arc<Mutex<Vec<GrayThumb>>>,
+    debug_enabled: Arc<AtomicBool>,
 }
 
 impl LiveScreenCapture {
     /// Starts the portal/PipeWire/Vulkan pipeline on a background thread and
-    /// waits for the format to be negotiated before returning. The fast
-    /// production path: only the final 1x1 texel is ever read back.
+    /// waits for the format to be negotiated before returning. The debug
+    /// thumbnail slots exist from the start (they're tiny), but the extra
+    /// blits/readback to fill them only happen once something calls
+    /// [`set_debug_enabled(true)`](Self::set_debug_enabled) — by default this
+    /// is the fast production path: only the final 1x1 texel is read back.
     ///
     /// **Shows the screen-share picker dialog the first time it runs** — the
     /// caller must warn the user before calling this.
     pub fn start() -> Result<Self> {
-        Self::start_impl(None)
-    }
-
-    /// Like [`start`](Self::start), but also extracts a handful of the mip
-    /// chain's stages as grayscale thumbnails every frame, for
-    /// [`debug_thumbnails`](Self::debug_thumbnails) — real extra GPU work (a
-    /// few small extra blits + readbacks a frame), so only pay for it when
-    /// something's actually going to display them.
-    pub fn start_debug() -> Result<Self> {
-        Self::start_impl(Some(Arc::new(Mutex::new(Vec::new()))))
-    }
-
-    fn start_impl(debug: Option<Arc<Mutex<Vec<GrayThumb>>>>) -> Result<Self> {
         let luma = Arc::new(AtomicU64::new(f64::to_bits(128.0)));
+        let debug_thumbs = Arc::new(Mutex::new(Vec::new()));
+        let debug_enabled = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
 
         let thread_luma = Arc::clone(&luma);
-        let thread_debug = debug.clone();
+        let thread_thumbs = Arc::clone(&debug_thumbs);
+        let thread_enabled = Arc::clone(&debug_enabled);
         std::thread::Builder::new()
             .name("nitwit-screen-capture".into())
             .spawn(move || {
-                if let Err(e) = run(thread_luma, thread_debug, ready_tx.clone()) {
+                if let Err(e) = run(thread_luma, thread_thumbs, thread_enabled, ready_tx.clone()) {
                     // run() only returns on a setup failure *before* signaling
                     // ready — once streaming starts it loops forever. Per-frame
                     // errors are logged and skipped inside run(), not propagated.
@@ -91,7 +83,11 @@ impl LiveScreenCapture {
             .recv()
             .context("screen-capture thread exited before negotiating a format")??;
 
-        Ok(Self { luma, debug })
+        Ok(Self {
+            luma,
+            debug_thumbs,
+            debug_enabled,
+        })
     }
 
     /// Mean luma (0-255) of the most recently averaged screen frame. Starts
@@ -101,14 +97,17 @@ impl LiveScreenCapture {
         f64::from_bits(self.luma.load(Ordering::Relaxed))
     }
 
+    /// Turns the extra debug-thumbnail extraction on or off. Takes effect on
+    /// the next captured frame.
+    pub fn set_debug_enabled(&self, enabled: bool) {
+        self.debug_enabled.store(enabled, Ordering::Relaxed);
+    }
+
     /// The most recent mip-chain thumbnails, first (full-res) to last (1x1).
-    /// Empty if this capture wasn't started with
-    /// [`start_debug`](Self::start_debug), or no frame has made it through yet.
+    /// Empty until debug extraction has been enabled and a frame has made it
+    /// through since.
     pub fn debug_thumbnails(&self) -> Vec<GrayThumb> {
-        self.debug
-            .as_ref()
-            .map(|d| d.lock().unwrap().clone())
-            .unwrap_or_default()
+        self.debug_thumbs.lock().unwrap().clone()
     }
 }
 
@@ -190,15 +189,6 @@ fn vk_format_for(format: VideoFormat) -> Option<vk::Format> {
 /// Mip levels needed to go from `max(width, height)` down to 1x1.
 fn mip_level_count(width: u32, height: u32) -> u32 {
     32 - (width.max(height)).leading_zeros()
-}
-
-/// Picks up to `count` level indices out of `0..levels`, evenly spaced and
-/// always including the first and last.
-fn pick_level_indices(levels: u32, count: u32) -> Vec<u32> {
-    if levels <= count {
-        return (0..levels).collect();
-    }
-    (0..count).map(|i| i * (levels - 1) / (count - 1)).collect()
 }
 
 /// Scales `(width, height)` down to fit within a `max_dim x max_dim` box,
@@ -321,10 +311,12 @@ struct MipPipeline {
     readback_ptr: *mut u8,
     readback_layout: vk::SubresourceLayout,
     debug_slots: Vec<DebugSlot>,
-    debug_shared: Option<Arc<Mutex<Vec<GrayThumb>>>>,
+    debug_thumbs: Arc<Mutex<Vec<GrayThumb>>>,
+    debug_enabled: Arc<AtomicBool>,
     command_buffer: vk::CommandBuffer,
     fence: vk::Fence,
     first_frame: bool,
+    debug_first_frame: bool,
 }
 
 impl MipPipeline {
@@ -333,7 +325,8 @@ impl MipPipeline {
         format: vk::Format,
         width: u32,
         height: u32,
-        debug_shared: Option<Arc<Mutex<Vec<GrayThumb>>>>,
+        debug_thumbs: Arc<Mutex<Vec<GrayThumb>>>,
+        debug_enabled: Arc<AtomicBool>,
     ) -> Result<Self> {
         let device = &gpu.device;
         let extent = vk::Extent3D {
@@ -429,78 +422,73 @@ impl MipPipeline {
             )?
         } as *mut u8;
 
-        let debug_slots = if debug_shared.is_some() {
-            pick_level_indices(levels, DEBUG_THUMB_COUNT)
-                .into_iter()
-                .map(|level| {
-                    let native = vk::Extent3D {
-                        width: (width >> level).max(1),
-                        height: (height >> level).max(1),
-                        depth: 1,
-                    };
-                    let (tw, th) = fit_within(native.width, native.height, DEBUG_THUMB_MAX_DIM);
-                    let extent = vk::Extent3D {
-                        width: tw,
-                        height: th,
-                        depth: 1,
-                    };
-                    let image = unsafe {
-                        device.create_image(
-                            &vk::ImageCreateInfo::default()
-                                .image_type(vk::ImageType::TYPE_2D)
-                                .format(format)
-                                .extent(extent)
-                                .mip_levels(1)
-                                .array_layers(1)
-                                .samples(vk::SampleCountFlags::TYPE_1)
-                                .tiling(vk::ImageTiling::LINEAR)
-                                .usage(vk::ImageUsageFlags::TRANSFER_DST)
-                                .sharing_mode(vk::SharingMode::EXCLUSIVE)
-                                .initial_layout(vk::ImageLayout::UNDEFINED),
-                            None,
-                        )?
-                    };
-                    let requirements = unsafe { device.get_image_memory_requirements(image) };
-                    let memory_type = gpu.find_memory_type(
-                        requirements.memory_type_bits,
-                        vk::MemoryPropertyFlags::HOST_VISIBLE
-                            | vk::MemoryPropertyFlags::HOST_COHERENT,
-                    )?;
-                    let memory = unsafe {
-                        device.allocate_memory(
-                            &vk::MemoryAllocateInfo::default()
-                                .allocation_size(requirements.size)
-                                .memory_type_index(memory_type),
-                            None,
-                        )?
-                    };
-                    unsafe { device.bind_image_memory(image, memory, 0)? };
-                    let layout = unsafe {
-                        device.get_image_subresource_layout(
-                            image,
-                            vk::ImageSubresource {
-                                aspect_mask: vk::ImageAspectFlags::COLOR,
-                                mip_level: 0,
-                                array_layer: 0,
-                            },
-                        )
-                    };
-                    let ptr = unsafe {
-                        device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?
-                    } as *mut u8;
-                    Ok(DebugSlot {
-                        level,
-                        extent,
+        let debug_slots = nitwit_common::pick_debug_levels(levels)
+            .into_iter()
+            .map(|level| {
+                let native = vk::Extent3D {
+                    width: (width >> level).max(1),
+                    height: (height >> level).max(1),
+                    depth: 1,
+                };
+                let (tw, th) = fit_within(native.width, native.height, DEBUG_THUMB_MAX_DIM);
+                let extent = vk::Extent3D {
+                    width: tw,
+                    height: th,
+                    depth: 1,
+                };
+                let image = unsafe {
+                    device.create_image(
+                        &vk::ImageCreateInfo::default()
+                            .image_type(vk::ImageType::TYPE_2D)
+                            .format(format)
+                            .extent(extent)
+                            .mip_levels(1)
+                            .array_layers(1)
+                            .samples(vk::SampleCountFlags::TYPE_1)
+                            .tiling(vk::ImageTiling::LINEAR)
+                            .usage(vk::ImageUsageFlags::TRANSFER_DST)
+                            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                            .initial_layout(vk::ImageLayout::UNDEFINED),
+                        None,
+                    )?
+                };
+                let requirements = unsafe { device.get_image_memory_requirements(image) };
+                let memory_type = gpu.find_memory_type(
+                    requirements.memory_type_bits,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                )?;
+                let memory = unsafe {
+                    device.allocate_memory(
+                        &vk::MemoryAllocateInfo::default()
+                            .allocation_size(requirements.size)
+                            .memory_type_index(memory_type),
+                        None,
+                    )?
+                };
+                unsafe { device.bind_image_memory(image, memory, 0)? };
+                let layout = unsafe {
+                    device.get_image_subresource_layout(
                         image,
-                        _memory: memory,
-                        ptr,
-                        layout,
-                    })
+                        vk::ImageSubresource {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: 0,
+                            array_layer: 0,
+                        },
+                    )
+                };
+                let ptr = unsafe {
+                    device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?
+                } as *mut u8;
+                Ok(DebugSlot {
+                    level,
+                    extent,
+                    image,
+                    _memory: memory,
+                    ptr,
+                    layout,
                 })
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            Vec::new()
-        };
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         let command_buffer = unsafe {
             device.allocate_command_buffers(
@@ -523,10 +511,12 @@ impl MipPipeline {
             readback_ptr,
             readback_layout,
             debug_slots,
-            debug_shared,
+            debug_thumbs,
+            debug_enabled,
             command_buffer,
             fence,
             first_frame: true,
+            debug_first_frame: true,
         })
     }
 
@@ -715,78 +705,82 @@ impl MipPipeline {
         }
 
         // Every mip level is TRANSFER_SRC_OPTIMAL at this point — pull out
-        // the chosen debug levels into their own small, fixed-size images.
-        for slot in &self.debug_slots {
-            let (slot_old_layout, slot_old_access) = if self.first_frame {
-                (vk::ImageLayout::UNDEFINED, vk::AccessFlags::empty())
-            } else {
-                (vk::ImageLayout::GENERAL, vk::AccessFlags::HOST_READ)
-            };
-            pipeline_barrier(
-                self.command_buffer,
-                &[vk::ImageMemoryBarrier::default()
-                    .image(slot.image)
-                    .old_layout(slot_old_layout)
-                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .src_access_mask(slot_old_access)
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .subresource_range(level_range(0))],
-            );
-            let native = mip_extent(slot.level);
-            let blit = vk::ImageBlit::default()
-                .src_subresource(
-                    vk::ImageSubresourceLayers::default()
-                        .aspect_mask(vk::ImageAspectFlags::COLOR)
-                        .mip_level(slot.level)
-                        .layer_count(1),
-                )
-                .src_offsets([
-                    vk::Offset3D::default(),
-                    vk::Offset3D {
-                        x: native.width as i32,
-                        y: native.height as i32,
-                        z: 1,
-                    },
-                ])
-                .dst_subresource(
-                    vk::ImageSubresourceLayers::default()
-                        .aspect_mask(vk::ImageAspectFlags::COLOR)
-                        .mip_level(0)
-                        .layer_count(1),
-                )
-                .dst_offsets([
-                    vk::Offset3D::default(),
-                    vk::Offset3D {
-                        x: slot.extent.width as i32,
-                        y: slot.extent.height as i32,
-                        z: 1,
-                    },
-                ]);
-            unsafe {
-                device.cmd_blit_image(
+        // the chosen debug levels into their own small, fixed-size images,
+        // but only when something actually wants to see them.
+        let debug_enabled = self.debug_enabled.load(Ordering::Relaxed);
+        if debug_enabled {
+            for slot in &self.debug_slots {
+                let (slot_old_layout, slot_old_access) = if self.debug_first_frame {
+                    (vk::ImageLayout::UNDEFINED, vk::AccessFlags::empty())
+                } else {
+                    (vk::ImageLayout::GENERAL, vk::AccessFlags::HOST_READ)
+                };
+                pipeline_barrier(
                     self.command_buffer,
-                    self.mip_image,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    slot.image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    std::slice::from_ref(&blit),
-                    vk::Filter::LINEAR,
-                )
-            };
-            pipeline_barrier(
-                self.command_buffer,
-                &[vk::ImageMemoryBarrier::default()
-                    .image(slot.image)
-                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .new_layout(vk::ImageLayout::GENERAL)
-                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::HOST_READ)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .subresource_range(level_range(0))],
-            );
+                    &[vk::ImageMemoryBarrier::default()
+                        .image(slot.image)
+                        .old_layout(slot_old_layout)
+                        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .src_access_mask(slot_old_access)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .subresource_range(level_range(0))],
+                );
+                let native = mip_extent(slot.level);
+                let blit = vk::ImageBlit::default()
+                    .src_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .mip_level(slot.level)
+                            .layer_count(1),
+                    )
+                    .src_offsets([
+                        vk::Offset3D::default(),
+                        vk::Offset3D {
+                            x: native.width as i32,
+                            y: native.height as i32,
+                            z: 1,
+                        },
+                    ])
+                    .dst_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .mip_level(0)
+                            .layer_count(1),
+                    )
+                    .dst_offsets([
+                        vk::Offset3D::default(),
+                        vk::Offset3D {
+                            x: slot.extent.width as i32,
+                            y: slot.extent.height as i32,
+                            z: 1,
+                        },
+                    ]);
+                unsafe {
+                    device.cmd_blit_image(
+                        self.command_buffer,
+                        self.mip_image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        slot.image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        std::slice::from_ref(&blit),
+                        vk::Filter::LINEAR,
+                    )
+                };
+                pipeline_barrier(
+                    self.command_buffer,
+                    &[vk::ImageMemoryBarrier::default()
+                        .image(slot.image)
+                        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .new_layout(vk::ImageLayout::GENERAL)
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::HOST_READ)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .subresource_range(level_range(0))],
+                );
+            }
         }
 
         pipeline_barrier(
@@ -879,7 +873,7 @@ impl MipPipeline {
         let value = 0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64;
         luma.store(value.to_bits(), Ordering::Relaxed);
 
-        if let Some(shared) = &self.debug_shared {
+        if debug_enabled {
             let thumbs = self
                 .debug_slots
                 .iter()
@@ -915,7 +909,8 @@ impl MipPipeline {
                     }
                 })
                 .collect();
-            *shared.lock().unwrap() = thumbs;
+            *self.debug_thumbs.lock().unwrap() = thumbs;
+            self.debug_first_frame = false;
         }
 
         unsafe {
@@ -932,13 +927,15 @@ struct UserData {
     gpu: GpuContext,
     pipeline: Option<MipPipeline>,
     luma: Arc<AtomicU64>,
-    debug: Option<Arc<Mutex<Vec<GrayThumb>>>>,
+    debug_thumbs: Arc<Mutex<Vec<GrayThumb>>>,
+    debug_enabled: Arc<AtomicBool>,
     ready_tx: Option<mpsc::Sender<Result<()>>>,
 }
 
 fn run(
     luma: Arc<AtomicU64>,
-    debug: Option<Arc<Mutex<Vec<GrayThumb>>>>,
+    debug_thumbs: Arc<Mutex<Vec<GrayThumb>>>,
+    debug_enabled: Arc<AtomicBool>,
     ready_tx: mpsc::Sender<Result<()>>,
 ) -> Result<()> {
     let session = portal::start_session()?;
@@ -959,7 +956,8 @@ fn run(
         gpu,
         pipeline: None,
         luma,
-        debug,
+        debug_thumbs,
+        debug_enabled,
         ready_tx: Some(ready_tx),
     };
 
@@ -999,7 +997,8 @@ fn run(
                 vk_format,
                 size.width,
                 size.height,
-                user_data.debug.clone(),
+                Arc::clone(&user_data.debug_thumbs),
+                Arc::clone(&user_data.debug_enabled),
             ) {
                 Ok(pipeline) => {
                     user_data.pipeline = Some(pipeline);

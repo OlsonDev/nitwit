@@ -10,6 +10,8 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use ini::Ini;
 
+pub mod debug_shm;
+
 /// All the user-tunable knobs, plus the fixed timing constants that aren't
 /// meant to be user-facing (yet) but live here so every binary agrees on them.
 #[derive(Debug, Clone, PartialEq)]
@@ -193,4 +195,27 @@ pub struct GrayThumb {
     pub height: u32,
     /// Row-major, one byte per pixel.
     pub pixels: Vec<u8>,
+}
+
+/// Picks 5 level indices out of `0..levels` to show as debug thumbnails —
+/// used by both the screen's GPU mip chain and the webcam's CPU pyramid, so
+/// the two rows of thumbnails line up on comparable detail levels.
+///
+/// Plain even spacing (`i * (levels - 1) / 4`) puts the 2nd thumbnail too
+/// close in resolution to the 1st to look meaningfully different. Instead:
+/// the 1st and 5th stay at the very first and very last level; the 2nd jumps
+/// to where plain even spacing would have put the *3rd* (skipping the
+/// unhelpfully-similar one); the 4th stays at plain even spacing's 4th; and
+/// the 3rd fills the resulting gap, at the midpoint between the (new) 2nd
+/// and 4th.
+pub fn pick_debug_levels(levels: u32) -> Vec<u32> {
+    const COUNT: u32 = 5;
+    if levels <= COUNT {
+        return (0..levels).collect();
+    }
+    let last = levels - 1;
+    let even = |i: u32| i * last / (COUNT - 1); // the old plain even-spacing formula
+    let (second, fourth) = (even(2), even(3));
+    let third = (second + fourth + 1) / 2;
+    vec![0, second, third, fourth, last]
 }

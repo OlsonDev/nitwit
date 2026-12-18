@@ -6,6 +6,9 @@
 //! decode, no Huffman parsing, no IDCT, nothing to wake a hardware decoder
 //! for. At the ~5fps this is sampled, that's effectively free on CPU.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
 use anyhow::{Context, Result};
 use nitwit_common::GrayThumb;
 use v4l::buffer::Type;
@@ -114,45 +117,41 @@ unsafe fn sum_y_samples_avx2(buf: &[u8]) -> u64 {
     simd_sum + sum_y_samples_scalar(remainder)
 }
 
-/// Grabs one frame using an already-open stream (the AC/"keep it open" path).
-pub fn sample_luma(stream: &mut MmapStream) -> Result<f64> {
+/// Grabs one frame using an already-open stream (the AC/"keep it open" path),
+/// and publishes it to `feed` — the single point where every frame this
+/// daemon ever reads passes through, so the debug pyramid ([`AmbientFeed`])
+/// is always built from a frame the production path was reading anyway,
+/// never from a second, independent open of the device.
+pub fn sample_luma(stream: &mut MmapStream, feed: &AmbientFeed) -> Result<f64> {
     let (buf, _meta) = stream.next().context("reading webcam frame")?;
-    Ok(mean_luma_yuyv(buf))
+    feed.publish(buf);
+    Ok(feed.luma())
 }
 
 /// Opens the webcam, grabs exactly one frame, and lets it close on return
 /// (the battery-throttled path).
-pub fn sample_luma_fresh() -> Result<f64> {
+pub fn sample_luma_fresh(feed: &AmbientFeed) -> Result<f64> {
     let dev = Device::new(0).context("opening /dev/video0")?;
     configure(&dev)?;
     let mut stream =
         MmapStream::with_buffers(&dev, Type::VideoCapture, 4).context("starting webcam stream")?;
-    sample_luma(&mut stream)
+    sample_luma(&mut stream, feed)
 }
 
-/// Debug-only: builds a software box-filter averaging pyramid from one fresh
-/// webcam frame, down to 1x1, and returns ~5 evenly-spaced stages of it as
-/// grayscale thumbnails — the same box-filter-averaging idea as the screen's
-/// GPU mip chain, just done on the CPU since this buffer never touches the
-/// GPU. Nothing in the production ambient-light path (`sample_luma`,
-/// `sample_luma_fresh`) calls this — it costs real CPU time to build the
-/// whole pyramid instead of just summing, so it only runs when the debug UI
-/// actually asks for it.
-pub fn capture_debug_pyramid() -> Result<Vec<GrayThumb>> {
-    let dev = Device::new(0).context("opening /dev/video0")?;
-    configure(&dev)?;
-    let mut stream =
-        MmapStream::with_buffers(&dev, Type::VideoCapture, 4).context("starting webcam stream")?;
-    let (buf, _meta) = stream.next().context("reading webcam frame")?;
+const DEBUG_THUMB_MAX_DIM: u32 = 160;
 
+/// Builds a software box-filter averaging pyramid from one YUYV frame's luma
+/// plane, down to 1x1, and returns ~5 evenly-spaced stages of it as
+/// grayscale thumbnails (each downscaled to fit within
+/// `DEBUG_THUMB_MAX_DIM`, matching the screen's GPU-side debug thumbnails so
+/// every tile displays at the same size) — the same box-filter-averaging
+/// idea as the screen's GPU mip chain, just done on the CPU since this
+/// buffer never touches the GPU.
+fn luma_pyramid(buf: &[u8], width: u32, height: u32) -> Vec<GrayThumb> {
     let mut level: Vec<u8> = buf.chunks_exact(2).map(|pair| pair[0]).collect();
-    let (mut w, mut h) = (WIDTH, HEIGHT);
+    let (mut w, mut h) = (width, height);
 
-    let mut chain = vec![GrayThumb {
-        width: w,
-        height: h,
-        pixels: level.clone(),
-    }];
+    let mut chain = vec![(w, h, level.clone())];
     while w > 1 || h > 1 {
         let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
         let mut next = vec![0u8; (nw * nh) as usize];
@@ -170,27 +169,136 @@ pub fn capture_debug_pyramid() -> Result<Vec<GrayThumb>> {
         level = next;
         w = nw;
         h = nh;
-        chain.push(GrayThumb {
-            width: w,
-            height: h,
-            pixels: level.clone(),
-        });
+        chain.push((w, h, level.clone()));
     }
 
-    Ok(pick_evenly_spaced(chain, 5))
+    nitwit_common::pick_debug_levels(chain.len() as u32)
+        .into_iter()
+        .map(|idx| chain[idx as usize].clone())
+        .map(|(w, h, pixels)| downscale(&pixels, w, h, DEBUG_THUMB_MAX_DIM))
+        .collect()
 }
 
-/// Picks up to `count` evenly-spaced entries from `chain`, always keeping the
-/// first (full-res) and last (1x1) stages.
-fn pick_evenly_spaced(chain: Vec<GrayThumb>, count: usize) -> Vec<GrayThumb> {
-    let n = chain.len();
-    if n <= count {
-        return chain;
+/// Nearest-neighbor downscale to fit within `max_dim x max_dim`, preserving
+/// aspect ratio — good enough for a small debug thumbnail.
+fn downscale(pixels: &[u8], width: u32, height: u32, max_dim: u32) -> GrayThumb {
+    let scale = (max_dim as f64 / width.max(height) as f64).min(1.0);
+    let (nw, nh) = (
+        ((width as f64 * scale).round() as u32).max(1),
+        ((height as f64 * scale).round() as u32).max(1),
+    );
+    let mut out = vec![0u8; (nw * nh) as usize];
+    for y in 0..nh {
+        let sy = (y * height / nh).min(height - 1);
+        for x in 0..nw {
+            let sx = (x * width / nw).min(width - 1);
+            out[(y * nw + x) as usize] = pixels[(sy * width + sx) as usize];
+        }
     }
-    (0..count)
-        .map(|i| i * (n - 1) / (count - 1))
-        .map(|idx| chain[idx].clone())
-        .collect()
+    GrayThumb {
+        width: nw,
+        height: nh,
+        pixels: out,
+    }
+}
+
+/// The daemon's single, shared view of "the latest webcam frame" — there is
+/// exactly one place that ever opens `/dev/video0` (whichever of
+/// [`sample_luma`] or [`sample_luma_fresh`] the main loop is using for the
+/// current power state), and every frame it reads gets published here.
+///
+/// This exists so the debug pyramid can be shown live without a second,
+/// independent open of the device: V4L2 only allows one capture session on
+/// a webcam at a time, so a separate "debug capture" thread opening the same
+/// device the production loop already holds open would just fail with
+/// `EBUSY`. Instead, [`debug_publish`](crate::debug_publish) only flips
+/// `debug_enabled` here based on whether a debug UI has asked for data — the
+/// expensive pyramid build then happens inline, on whatever cadence the main
+/// loop already samples the webcam at, with zero extra device access.
+pub struct AmbientFeed {
+    luma: AtomicU64,
+    thumbs: Mutex<Vec<GrayThumb>>,
+    debug_enabled: AtomicBool,
+}
+
+impl AmbientFeed {
+    pub fn new() -> Self {
+        Self {
+            luma: AtomicU64::new(f64::to_bits(128.0)),
+            thumbs: Mutex::new(Vec::new()),
+            debug_enabled: AtomicBool::new(false),
+        }
+    }
+
+    pub fn set_debug_enabled(&self, enabled: bool) {
+        self.debug_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn luma(&self) -> f64 {
+        f64::from_bits(self.luma.load(Ordering::Relaxed))
+    }
+
+    pub fn thumbnails(&self) -> Vec<GrayThumb> {
+        self.thumbs.lock().unwrap().clone()
+    }
+
+    fn publish(&self, buf: &[u8]) {
+        self.luma
+            .store(mean_luma_yuyv(buf).to_bits(), Ordering::Relaxed);
+        if self.debug_enabled.load(Ordering::Relaxed) {
+            *self.thumbs.lock().unwrap() = luma_pyramid(buf, WIDTH, HEIGHT);
+        }
+    }
+}
+
+impl Default for AmbientFeed {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Keeps one open stream continuously drained in the background (the AC
+/// path): without this, a stream that's only read once every
+/// `ac_interval_ms` lets the driver's small buffer ring fill up and stall,
+/// so the next read returns a frame that's already seconds stale. Draining
+/// as fast as the camera delivers frames (here, published into an
+/// [`AmbientFeed`] on every one) keeps whatever [`AmbientFeed::luma`] last
+/// saw only one frame-interval old, however rarely the main loop actually
+/// asks for it.
+pub struct WebcamDrain {
+    stop: Arc<AtomicBool>,
+}
+
+impl WebcamDrain {
+    pub fn start(ambient: Arc<AmbientFeed>) -> Result<Self> {
+        let (dev, mut stream) = open_persistent()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        std::thread::Builder::new()
+            .name("nitwit-webcam-drain".into())
+            .spawn(move || {
+                let _dev = dev; // kept alive for as long as `stream` borrows it
+                while !thread_stop.load(Ordering::Relaxed) {
+                    match stream.next() {
+                        Ok((buf, _meta)) => ambient.publish(buf),
+                        Err(e) => {
+                            eprintln!("nitwit: webcam drain thread stopping: {e:#}");
+                            break;
+                        }
+                    }
+                }
+            })
+            .context("spawning webcam drain thread")?;
+        Ok(Self { stop })
+    }
+}
+
+impl Drop for WebcamDrain {
+    fn drop(&mut self) {
+        // Lets the thread notice on its next frame and exit, which drops
+        // the device/stream and releases it.
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Opens the webcam and starts a stream that stays alive across repeated

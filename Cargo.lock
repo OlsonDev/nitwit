@@ -2472,6 +2472,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "dirs",
+ "memmap2",
  "notify",
  "rust-ini",
 ]
@@ -2498,7 +2499,6 @@ dependencies = [
  "eframe",
  "egui",
  "nitwit-common",
- "nitwit-daemon",
 ]
 
 [[package]]

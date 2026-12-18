@@ -9,3 +9,4 @@ anyhow = { workspace = true }
 ini = { package = "rust-ini", version = "0.21" }
 dirs = "5"
 notify = "6"
+memmap2 = "0.9.12"

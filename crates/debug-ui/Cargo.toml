@@ -13,4 +13,3 @@ anyhow = { workspace = true }
 nitwit-common = { path = "../common" }
 eframe = "0.28"
 egui = "0.28"
-nitwit-daemon = { version = "0.1.0", path = "../daemon" }

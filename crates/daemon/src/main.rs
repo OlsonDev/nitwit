@@ -11,7 +11,9 @@ fn main() -> Result<()> {
     let power_devil = PowerDevil::connect()?;
     let power = Power::connect()?;
     eprintln!("nitwit: starting live screen capture — pick a screen and confirm if prompted");
-    let capture = LiveScreenCapture::start()?;
+    let capture = Arc::new(LiveScreenCapture::start()?);
+    let ambient = Arc::new(webcam::AmbientFeed::new());
+    nitwit_daemon::debug_publish::spawn(Arc::clone(&capture), Arc::clone(&ambient));
     let max_brightness = power_devil.max_brightness()?;
 
     let config = Arc::new(Mutex::new(Config::load()?));
@@ -64,7 +66,7 @@ fn main() -> Result<()> {
                 if !s.on_battery || s.percentage <= cfg.low_battery_sleep_pct {
                     break;
                 }
-                match webcam::sample_luma_fresh() {
+                match webcam::sample_luma_fresh(&ambient) {
                     Ok(ambient) => run_cycle(
                         &power_devil,
                         &capture,
@@ -78,8 +80,12 @@ fn main() -> Result<()> {
                 std::thread::sleep(Duration::from_millis(interval));
             }
         } else {
-            let (_dev, mut stream) = match webcam::open_persistent() {
-                Ok(pair) => pair,
+            // Drains the webcam continuously in the background so whatever
+            // AmbientFeed::luma() returns is always at most one camera
+            // frame-interval old, no matter how rarely this loop asks for
+            // it (see WebcamDrain's docs).
+            let _drain = match webcam::WebcamDrain::start(Arc::clone(&ambient)) {
+                Ok(d) => d,
                 Err(e) => {
                     eprintln!("nitwit: failed to open webcam persistently: {e:#}");
                     std::thread::sleep(Duration::from_millis(cfg.ac_interval_ms));
@@ -95,17 +101,14 @@ fn main() -> Result<()> {
                 if s.on_battery {
                     break;
                 }
-                match webcam::sample_luma(&mut stream) {
-                    Ok(ambient) => run_cycle(
-                        &power_devil,
-                        &capture,
-                        ambient,
-                        max_brightness,
-                        &cfg,
-                        &mut smoothed_frac,
-                    ),
-                    Err(e) => eprintln!("nitwit: webcam sample failed: {e:#}"),
-                }
+                run_cycle(
+                    &power_devil,
+                    &capture,
+                    ambient.luma(),
+                    max_brightness,
+                    &cfg,
+                    &mut smoothed_frac,
+                );
                 std::thread::sleep(Duration::from_millis(cfg.ac_interval_ms));
             }
         }
@@ -137,10 +140,17 @@ fn run_cycle(
 /// Dark room + bright/white content => dim, biased and clamped per config.
 /// Bright room, or dark content, stays near full brightness.
 fn target_fraction(ambient_luma: f64, content_luma: f64, cfg: &Config) -> f64 {
+    // `f64::clamp` panics if min > max — and the config's min/max sliders
+    // can be dragged independently, so a user can (and, while testing this,
+    // did) set min above max. Sort them here rather than trust the config.
+    let (min_frac, max_frac) = if cfg.min_brightness_frac <= cfg.max_brightness_frac {
+        (cfg.min_brightness_frac, cfg.max_brightness_frac)
+    } else {
+        (cfg.max_brightness_frac, cfg.min_brightness_frac)
+    };
     let ambient_norm = (ambient_luma / 255.0).clamp(0.0, 1.0);
     let content_norm = (content_luma / 255.0).clamp(0.0, 1.0);
     let discomfort = content_norm * (1.0 - ambient_norm);
-    let base =
-        cfg.max_brightness_frac - discomfort * (cfg.max_brightness_frac - cfg.min_brightness_frac);
-    (base * cfg.bias).clamp(cfg.min_brightness_frac, cfg.max_brightness_frac)
+    let base = max_frac - discomfort * (max_frac - min_frac);
+    (base * cfg.bias).clamp(min_frac, max_frac)
 }
