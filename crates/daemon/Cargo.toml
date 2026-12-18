@@ -17,7 +17,6 @@ anyhow = { workspace = true }
 zbus = { workspace = true }
 nitwit-common = { path = "../common" }
 v4l = "0.14"
-tempfile = "3"
 pipewire = { version = "0.10.1", features = ["v0_3_77"] }
 serde = "1.0.230"
 ash = "0.38.0"

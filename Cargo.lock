@@ -2486,7 +2486,6 @@ dependencies = [
  "nitwit-common",
  "pipewire",
  "serde",
- "tempfile",
  "v4l",
  "zbus 4.4.0",
 ]

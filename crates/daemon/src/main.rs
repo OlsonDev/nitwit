@@ -3,13 +3,15 @@ use std::time::Duration;
 
 use anyhow::Result;
 use nitwit_common::Config;
+use nitwit_daemon::capture::LiveScreenCapture;
 use nitwit_daemon::power::{Power, PowerDevil};
-use nitwit_daemon::{screen, webcam};
+use nitwit_daemon::webcam;
 
 fn main() -> Result<()> {
     let power_devil = PowerDevil::connect()?;
     let power = Power::connect()?;
-    let screenshot = screen::ScreenShot::connect()?;
+    eprintln!("nitwit: starting live screen capture — pick a screen and confirm if prompted");
+    let capture = LiveScreenCapture::start()?;
     let max_brightness = power_devil.max_brightness()?;
 
     let config = Arc::new(Mutex::new(Config::load()?));
@@ -65,7 +67,7 @@ fn main() -> Result<()> {
                 match webcam::sample_luma_fresh() {
                     Ok(ambient) => run_cycle(
                         &power_devil,
-                        &screenshot,
+                        &capture,
                         ambient,
                         max_brightness,
                         &cfg,
@@ -96,7 +98,7 @@ fn main() -> Result<()> {
                 match webcam::sample_luma(&mut stream) {
                     Ok(ambient) => run_cycle(
                         &power_devil,
-                        &screenshot,
+                        &capture,
                         ambient,
                         max_brightness,
                         &cfg,
@@ -112,19 +114,13 @@ fn main() -> Result<()> {
 
 fn run_cycle(
     power_devil: &PowerDevil,
-    screenshot: &screen::ScreenShot,
+    capture: &LiveScreenCapture,
     ambient_luma: f64,
     max_brightness: i32,
     cfg: &Config,
     smoothed_frac: &mut f64,
 ) {
-    let content_luma = match screenshot.sample_luma() {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("nitwit: screen sample failed: {e:#}");
-            return;
-        }
-    };
+    let content_luma = capture.content_luma();
     let target = target_fraction(ambient_luma, content_luma, cfg);
     *smoothed_frac += cfg.ema_alpha * (target - *smoothed_frac);
     let value = (*smoothed_frac * max_brightness as f64).round() as i32;
@@ -144,6 +140,7 @@ fn target_fraction(ambient_luma: f64, content_luma: f64, cfg: &Config) -> f64 {
     let ambient_norm = (ambient_luma / 255.0).clamp(0.0, 1.0);
     let content_norm = (content_luma / 255.0).clamp(0.0, 1.0);
     let discomfort = content_norm * (1.0 - ambient_norm);
-    let base = cfg.max_brightness_frac - discomfort * (cfg.max_brightness_frac - cfg.min_brightness_frac);
+    let base =
+        cfg.max_brightness_frac - discomfort * (cfg.max_brightness_frac - cfg.min_brightness_frac);
     (base * cfg.bias).clamp(cfg.min_brightness_frac, cfg.max_brightness_frac)
 }

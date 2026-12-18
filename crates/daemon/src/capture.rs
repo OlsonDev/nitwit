@@ -1,0 +1,896 @@
+//! Live screen-content brightness, via the portal/PipeWire/Vulkan pipeline
+//! proven out in the `vulkan_import` and `mip_average` examples — replaces
+//! the one-shot KWin `ScreenShot2` polling that used to live here as
+//! `screen.rs`.
+//!
+//! Runs its own background thread: one portal session, one PipeWire stream,
+//! one Vulkan device, for the daemon's whole lifetime. Every presented frame
+//! gets GPU-mipmapped down to 1x1 and the result is published to an atomic
+//! the main loop reads whenever it wants — never blocking on the GPU.
+//!
+//! Async by construction: at most one mip-chain submission is ever in
+//! flight. A frame that arrives while the previous submission is still
+//! running on the GPU is simply dropped (checked with a non-blocking
+//! `vkGetFenceStatus`, never `vkWaitForFences`) — the screen doesn't need
+//! every frame averaged, just a steady stream of fairly-recent ones, and the
+//! daemon's own EMA smoothing over in `main.rs` absorbs the resulting jitter.
+
+use std::ffi::CStr;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+
+use anyhow::{Context, Result};
+use ash::vk;
+use pipewire as pw;
+use pw::spa;
+use spa::param::format::{FormatProperties, MediaSubtype, MediaType};
+use spa::param::format_utils;
+use spa::param::video::{VideoFormat, VideoInfoRaw};
+use spa::pod::{object, property, Object, Pod, Property, PropertyFlags};
+use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Rectangle};
+
+use crate::portal;
+
+const DRM_FORMAT_MOD_INVALID: i64 = 0x00ff_ffff_ffff_ffffu64 as i64;
+
+/// A running capture session. Dropping this has no effect on the background
+/// thread (it runs for the process's lifetime, like the daemon itself) — it
+/// only exists to hand out [`content_luma`](Self::content_luma) reads.
+pub struct LiveScreenCapture {
+    luma: Arc<AtomicU64>,
+}
+
+impl LiveScreenCapture {
+    /// Starts the portal/PipeWire/Vulkan pipeline on a background thread and
+    /// waits for the format to be negotiated before returning.
+    ///
+    /// **Shows the screen-share picker dialog the first time it runs** — the
+    /// caller must warn the user before calling this.
+    pub fn start() -> Result<Self> {
+        let luma = Arc::new(AtomicU64::new(f64::to_bits(128.0)));
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
+
+        let thread_luma = Arc::clone(&luma);
+        std::thread::Builder::new()
+            .name("nitwit-screen-capture".into())
+            .spawn(move || {
+                if let Err(e) = run(thread_luma, ready_tx.clone()) {
+                    // run() only returns on a setup failure *before* signaling
+                    // ready — once streaming starts it loops forever. Per-frame
+                    // errors are logged and skipped inside run(), not propagated.
+                    let _ = ready_tx.send(Err(e));
+                }
+            })
+            .context("spawning screen-capture thread")?;
+
+        ready_rx
+            .recv()
+            .context("screen-capture thread exited before negotiating a format")??;
+
+        Ok(Self { luma })
+    }
+
+    /// Mean luma (0-255) of the most recently averaged screen frame. Starts
+    /// at a neutral 128.0 until the first frame has made it through the mip
+    /// chain and readback.
+    pub fn content_luma(&self) -> f64 {
+        f64::from_bits(self.luma.load(Ordering::Relaxed))
+    }
+}
+
+fn video_format_offer(with_dmabuf_modifier: bool) -> Object {
+    let mut obj = object!(
+        spa::utils::SpaTypes::ObjectParamFormat,
+        spa::param::ParamType::EnumFormat,
+        property!(FormatProperties::MediaType, Id, MediaType::Video),
+        property!(FormatProperties::MediaSubtype, Id, MediaSubtype::Raw),
+        property!(
+            FormatProperties::VideoFormat,
+            Choice,
+            Enum,
+            Id,
+            VideoFormat::RGB,
+            VideoFormat::RGB,
+            VideoFormat::RGBA,
+            VideoFormat::RGBx,
+            VideoFormat::BGRx,
+            VideoFormat::YUY2,
+            VideoFormat::I420,
+        ),
+        property!(
+            FormatProperties::VideoSize,
+            Choice,
+            Range,
+            Rectangle,
+            Rectangle {
+                width: 1920,
+                height: 1080
+            },
+            Rectangle {
+                width: 1,
+                height: 1
+            },
+            Rectangle {
+                width: 8192,
+                height: 8192
+            }
+        ),
+        property!(
+            FormatProperties::VideoFramerate,
+            Choice,
+            Range,
+            Fraction,
+            Fraction { num: 60, denom: 1 },
+            Fraction { num: 0, denom: 1 },
+            Fraction {
+                num: 1000,
+                denom: 1
+            }
+        ),
+    );
+    if with_dmabuf_modifier {
+        obj.properties.push(Property {
+            key: FormatProperties::VideoModifier.as_raw(),
+            flags: PropertyFlags::MANDATORY | PropertyFlags::DONT_FIXATE,
+            value: spa::pod::Value::Choice(spa::pod::ChoiceValue::Long(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Enum {
+                    default: DRM_FORMAT_MOD_INVALID,
+                    alternatives: vec![DRM_FORMAT_MOD_INVALID],
+                },
+            ))),
+        });
+    }
+    obj
+}
+
+fn vk_format_for(format: VideoFormat) -> Option<vk::Format> {
+    match format {
+        VideoFormat::RGBA | VideoFormat::RGBx => Some(vk::Format::R8G8B8A8_UNORM),
+        VideoFormat::BGRA | VideoFormat::BGRx => Some(vk::Format::B8G8R8A8_UNORM),
+        VideoFormat::RGB => Some(vk::Format::R8G8B8_UNORM),
+        _ => None,
+    }
+}
+
+/// Mip levels needed to go from `max(width, height)` down to 1x1.
+fn mip_level_count(width: u32, height: u32) -> u32 {
+    32 - (width.max(height)).leading_zeros()
+}
+
+/// Vulkan instance/device/queue — created once, lives for the thread's
+/// lifetime (the process exiting is what finally tears it down).
+struct GpuContext {
+    _entry: ash::Entry,
+    _instance: ash::Instance,
+    device: ash::Device,
+    queue: vk::Queue,
+    memory_properties: vk::PhysicalDeviceMemoryProperties,
+    command_pool: vk::CommandPool,
+}
+
+impl GpuContext {
+    fn new() -> Result<Self> {
+        let entry = unsafe { ash::Entry::load()? };
+        let app_info = vk::ApplicationInfo::default()
+            .application_name(c"nitwit-daemon")
+            .api_version(vk::API_VERSION_1_2);
+        let instance_create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
+        let instance = unsafe { entry.create_instance(&instance_create_info, None)? };
+
+        let physical_device = unsafe { find_intel_physical_device(&instance)? };
+        let memory_properties =
+            unsafe { instance.get_physical_device_memory_properties(physical_device) };
+
+        let queue_priorities = [1.0f32];
+        let queue_create_info = vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(0)
+            .queue_priorities(&queue_priorities);
+        let device_extensions = [
+            vk::KHR_EXTERNAL_MEMORY_FD_NAME.as_ptr(),
+            vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME.as_ptr(),
+            vk::EXT_IMAGE_DRM_FORMAT_MODIFIER_NAME.as_ptr(),
+            vk::EXT_QUEUE_FAMILY_FOREIGN_NAME.as_ptr(),
+        ];
+        let device_create_info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(std::slice::from_ref(&queue_create_info))
+            .enabled_extension_names(&device_extensions);
+        let device = unsafe { instance.create_device(physical_device, &device_create_info, None)? };
+        let queue = unsafe { device.get_device_queue(0, 0) };
+
+        let command_pool = unsafe {
+            device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(0)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )?
+        };
+
+        Ok(Self {
+            _entry: entry,
+            _instance: instance,
+            device,
+            queue,
+            memory_properties,
+            command_pool,
+        })
+    }
+
+    fn find_memory_type(
+        &self,
+        type_bits: u32,
+        required_flags: vk::MemoryPropertyFlags,
+    ) -> Result<u32> {
+        (0..self.memory_properties.memory_type_count)
+            .find(|&i| {
+                type_bits & (1 << i) != 0
+                    && self.memory_properties.memory_types[i as usize]
+                        .property_flags
+                        .contains(required_flags)
+            })
+            .ok_or_else(|| anyhow::anyhow!("no Vulkan memory type matches {required_flags:?}"))
+    }
+}
+
+unsafe fn find_intel_physical_device(instance: &ash::Instance) -> Result<vk::PhysicalDevice> {
+    let devices = unsafe { instance.enumerate_physical_devices()? };
+    for pd in devices {
+        let props = unsafe { instance.get_physical_device_properties(pd) };
+        let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }.to_string_lossy();
+        if name.contains("Intel") {
+            return Ok(pd);
+        }
+    }
+    anyhow::bail!("no Intel GPU found among Vulkan physical devices")
+}
+
+/// The persistent per-session pipeline: the device-local mip chain, the
+/// host-visible 1x1 readback target, and the one in-flight submission slot.
+struct MipPipeline {
+    extent: vk::Extent3D,
+    format: vk::Format,
+    levels: u32,
+    mip_image: vk::Image,
+    _mip_memory: vk::DeviceMemory,
+    readback_image: vk::Image,
+    _readback_memory: vk::DeviceMemory,
+    readback_ptr: *mut u8,
+    readback_layout: vk::SubresourceLayout,
+    command_buffer: vk::CommandBuffer,
+    fence: vk::Fence,
+    first_frame: bool,
+}
+
+impl MipPipeline {
+    fn new(gpu: &GpuContext, format: vk::Format, width: u32, height: u32) -> Result<Self> {
+        let device = &gpu.device;
+        let extent = vk::Extent3D {
+            width,
+            height,
+            depth: 1,
+        };
+        let levels = mip_level_count(width, height);
+
+        let mip_image = unsafe {
+            device.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(extent)
+                    .mip_levels(levels)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )?
+        };
+        let mip_requirements = unsafe { device.get_image_memory_requirements(mip_image) };
+        let mip_memory_type = gpu.find_memory_type(
+            mip_requirements.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )?;
+        let mip_memory = unsafe {
+            device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(mip_requirements.size)
+                    .memory_type_index(mip_memory_type),
+                None,
+            )?
+        };
+        unsafe { device.bind_image_memory(mip_image, mip_memory, 0)? };
+
+        let readback_image = unsafe {
+            device.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(vk::Extent3D {
+                        width: 1,
+                        height: 1,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::LINEAR)
+                    .usage(vk::ImageUsageFlags::TRANSFER_DST)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )?
+        };
+        let readback_requirements = unsafe { device.get_image_memory_requirements(readback_image) };
+        let readback_memory_type = gpu.find_memory_type(
+            readback_requirements.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        let readback_memory = unsafe {
+            device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(readback_requirements.size)
+                    .memory_type_index(readback_memory_type),
+                None,
+            )?
+        };
+        unsafe { device.bind_image_memory(readback_image, readback_memory, 0)? };
+        let readback_layout = unsafe {
+            device.get_image_subresource_layout(
+                readback_image,
+                vk::ImageSubresource {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    array_layer: 0,
+                },
+            )
+        };
+        // Mapped once and kept mapped for the pipeline's lifetime — HOST_COHERENT
+        // memory needs no explicit flush/invalidate around each read.
+        let readback_ptr = unsafe {
+            device.map_memory(
+                readback_memory,
+                0,
+                vk::WHOLE_SIZE,
+                vk::MemoryMapFlags::empty(),
+            )?
+        } as *mut u8;
+
+        let command_buffer = unsafe {
+            device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(gpu.command_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )?[0]
+        };
+        let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None)? };
+
+        Ok(Self {
+            extent,
+            format,
+            levels,
+            mip_image,
+            _mip_memory: mip_memory,
+            readback_image,
+            _readback_memory: readback_memory,
+            readback_ptr,
+            readback_layout,
+            command_buffer,
+            fence,
+            first_frame: true,
+        })
+    }
+
+    /// Records and submits the mip-chain generation + readback for one
+    /// captured frame, waits for it to finish, and publishes the result.
+    fn submit(
+        &mut self,
+        gpu: &GpuContext,
+        src_image: vk::Image,
+        src_memory: vk::DeviceMemory,
+        luma: &AtomicU64,
+    ) -> Result<()> {
+        let device = &gpu.device;
+        unsafe { device.reset_fences(std::slice::from_ref(&self.fence))? };
+        unsafe {
+            device
+                .reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())?
+        };
+        unsafe {
+            device
+                .begin_command_buffer(self.command_buffer, &vk::CommandBufferBeginInfo::default())?
+        };
+
+        let whole_mip_range = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .base_mip_level(0)
+            .level_count(self.levels)
+            .base_array_layer(0)
+            .layer_count(1);
+        let level_range = |level: u32| {
+            vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .base_mip_level(level)
+                .level_count(1)
+                .base_array_layer(0)
+                .layer_count(1)
+        };
+        let pipeline_barrier = |cb, barriers: &[vk::ImageMemoryBarrier]| unsafe {
+            device.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::HOST,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                barriers,
+            )
+        };
+
+        let (mip_old_layout, mip_old_access) = if self.first_frame {
+            (vk::ImageLayout::UNDEFINED, vk::AccessFlags::empty())
+        } else {
+            (
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::AccessFlags::TRANSFER_READ,
+            )
+        };
+        let (readback_old_layout, readback_old_access) = if self.first_frame {
+            (vk::ImageLayout::UNDEFINED, vk::AccessFlags::empty())
+        } else {
+            (vk::ImageLayout::GENERAL, vk::AccessFlags::HOST_READ)
+        };
+
+        pipeline_barrier(
+            self.command_buffer,
+            &[
+                vk::ImageMemoryBarrier::default()
+                    .image(src_image)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .subresource_range(level_range(0)),
+                vk::ImageMemoryBarrier::default()
+                    .image(self.mip_image)
+                    .old_layout(mip_old_layout)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .src_access_mask(mip_old_access)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .subresource_range(whole_mip_range),
+            ],
+        );
+
+        let copy_in = vk::ImageCopy::default()
+            .src_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .mip_level(0)
+                    .layer_count(1),
+            )
+            .dst_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .mip_level(0)
+                    .layer_count(1),
+            )
+            .extent(self.extent);
+        unsafe {
+            device.cmd_copy_image(
+                self.command_buffer,
+                src_image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                self.mip_image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                std::slice::from_ref(&copy_in),
+            )
+        };
+
+        pipeline_barrier(
+            self.command_buffer,
+            &[vk::ImageMemoryBarrier::default()
+                .image(self.mip_image)
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .subresource_range(level_range(0))],
+        );
+
+        let mip_extent = |level: u32| vk::Extent3D {
+            width: (self.extent.width >> level).max(1),
+            height: (self.extent.height >> level).max(1),
+            depth: 1,
+        };
+        for level in 1..self.levels {
+            let src_extent = mip_extent(level - 1);
+            let dst_extent = mip_extent(level);
+            let blit = vk::ImageBlit::default()
+                .src_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .mip_level(level - 1)
+                        .layer_count(1),
+                )
+                .src_offsets([
+                    vk::Offset3D::default(),
+                    vk::Offset3D {
+                        x: src_extent.width as i32,
+                        y: src_extent.height as i32,
+                        z: 1,
+                    },
+                ])
+                .dst_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .mip_level(level)
+                        .layer_count(1),
+                )
+                .dst_offsets([
+                    vk::Offset3D::default(),
+                    vk::Offset3D {
+                        x: dst_extent.width as i32,
+                        y: dst_extent.height as i32,
+                        z: 1,
+                    },
+                ]);
+            unsafe {
+                device.cmd_blit_image(
+                    self.command_buffer,
+                    self.mip_image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    self.mip_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    std::slice::from_ref(&blit),
+                    vk::Filter::LINEAR,
+                )
+            };
+            pipeline_barrier(
+                self.command_buffer,
+                &[vk::ImageMemoryBarrier::default()
+                    .image(self.mip_image)
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .subresource_range(level_range(level))],
+            );
+        }
+
+        pipeline_barrier(
+            self.command_buffer,
+            &[vk::ImageMemoryBarrier::default()
+                .image(self.readback_image)
+                .old_layout(readback_old_layout)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .src_access_mask(readback_old_access)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .subresource_range(level_range(0))],
+        );
+        let final_copy = vk::ImageCopy::default()
+            .src_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .mip_level(self.levels - 1)
+                    .layer_count(1),
+            )
+            .dst_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .mip_level(0)
+                    .layer_count(1),
+            )
+            .extent(vk::Extent3D {
+                width: 1,
+                height: 1,
+                depth: 1,
+            });
+        unsafe {
+            device.cmd_copy_image(
+                self.command_buffer,
+                self.mip_image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                self.readback_image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                std::slice::from_ref(&final_copy),
+            )
+        };
+        pipeline_barrier(
+            self.command_buffer,
+            &[vk::ImageMemoryBarrier::default()
+                .image(self.readback_image)
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .subresource_range(level_range(0))],
+        );
+
+        unsafe { device.end_command_buffer(self.command_buffer)? };
+        unsafe {
+            device.queue_submit(
+                gpu.queue,
+                std::slice::from_ref(
+                    &vk::SubmitInfo::default()
+                        .command_buffers(std::slice::from_ref(&self.command_buffer)),
+                ),
+                self.fence,
+            )?
+        };
+
+        // Waited out here rather than deferred to whenever the next frame
+        // happens to show up: KWin's portal stream is damage-gated and can
+        // go quiet for a long time when the screen is static, so "check the
+        // previous submission's fence when the next frame arrives" would
+        // leave `luma` stuck on a stale value indefinitely. A bounded wait
+        // is fine in practice — this mip chain finishes in well under a
+        // millisecond on this hardware (confirmed in the `mip_average`
+        // example) — but TODO: replace with a PipeWire timer source so this
+        // thread's event loop never blocks at all, once that's worth doing.
+        unsafe { device.wait_for_fences(std::slice::from_ref(&self.fence), true, 200_000_000)? };
+
+        let texel = unsafe {
+            std::slice::from_raw_parts(
+                self.readback_ptr.add(self.readback_layout.offset as usize),
+                4,
+            )
+        };
+        let (r, g, b) = match self.format {
+            vk::Format::B8G8R8A8_UNORM => (texel[2], texel[1], texel[0]),
+            vk::Format::R8G8B8A8_UNORM => (texel[0], texel[1], texel[2]),
+            _ => (texel[0], texel[0], texel[0]),
+        };
+        let value = 0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64;
+        luma.store(value.to_bits(), Ordering::Relaxed);
+
+        unsafe {
+            device.free_memory(src_memory, None);
+            device.destroy_image(src_image, None);
+        }
+        self.first_frame = false;
+        Ok(())
+    }
+}
+
+struct UserData {
+    format: VideoInfoRaw,
+    gpu: GpuContext,
+    pipeline: Option<MipPipeline>,
+    luma: Arc<AtomicU64>,
+    ready_tx: Option<mpsc::Sender<Result<()>>>,
+}
+
+fn run(luma: Arc<AtomicU64>, ready_tx: mpsc::Sender<Result<()>>) -> Result<()> {
+    let session = portal::start_session()?;
+    eprintln!(
+        "nitwit: live screen capture session ready: node_id={}",
+        session.node_id
+    );
+
+    let gpu = GpuContext::new()?;
+
+    pw::init();
+    let mainloop = pw::main_loop::MainLoopRc::new(None)?;
+    let context = pw::context::ContextRc::new(&mainloop, None)?;
+    let core = context.connect_fd_rc(session.pipewire_fd, None)?;
+
+    let user_data = UserData {
+        format: Default::default(),
+        gpu,
+        pipeline: None,
+        luma,
+        ready_tx: Some(ready_tx),
+    };
+
+    let props = pw::properties::properties! {
+        *pw::keys::MEDIA_TYPE => "Video",
+        *pw::keys::MEDIA_CATEGORY => "Capture",
+        *pw::keys::MEDIA_ROLE => "Screen",
+    };
+    let stream = pw::stream::StreamBox::new(&core, "nitwit-screen-capture", props)?;
+
+    let _listener = stream
+        .add_local_listener_with_user_data(user_data)
+        .param_changed(|_stream, user_data, id, param| {
+            let Some(param) = param else { return };
+            if id != spa::param::ParamType::Format.as_raw() {
+                return;
+            }
+            let Ok((media_type, media_subtype)) = format_utils::parse_format(param) else {
+                return;
+            };
+            if media_type != MediaType::Video || media_subtype != MediaSubtype::Raw {
+                return;
+            }
+            if user_data.format.parse(param).is_err() {
+                return;
+            }
+            let Some(vk_format) = vk_format_for(user_data.format.format()) else {
+                eprintln!(
+                    "nitwit: unhandled negotiated screen format {:?}",
+                    user_data.format.format()
+                );
+                return;
+            };
+            let size = user_data.format.size();
+            match MipPipeline::new(&user_data.gpu, vk_format, size.width, size.height) {
+                Ok(pipeline) => {
+                    user_data.pipeline = Some(pipeline);
+                    if let Some(tx) = user_data.ready_tx.take() {
+                        let _ = tx.send(Ok(()));
+                    }
+                }
+                Err(e) => eprintln!("nitwit: failed to set up the GPU mip pipeline: {e:#}"),
+            }
+        })
+        .process(|stream, user_data| {
+            let Some(pipeline) = user_data.pipeline.as_mut() else {
+                return;
+            };
+
+            let Some(mut buffer) = stream.dequeue_buffer() else {
+                return;
+            };
+            let datas = buffer.datas_mut();
+            let Some(data) = datas.first_mut() else {
+                return;
+            };
+            if data.type_() != spa::buffer::DataType::DmaBuf {
+                return;
+            }
+            let raw_fd: RawFd = data.fd() as RawFd;
+            let dup_fd = unsafe { libc::dup(raw_fd) };
+            if dup_fd < 0 {
+                return;
+            }
+            let fd: OwnedFd = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(dup_fd) };
+            let chunk = data.chunk();
+            let modifier = user_data.format.modifier();
+
+            match import_dmabuf(
+                &user_data.gpu,
+                pipeline,
+                fd.as_raw_fd(),
+                chunk.offset(),
+                chunk.size(),
+                chunk.stride(),
+                modifier,
+            ) {
+                Ok((src_image, src_memory)) => {
+                    // Vulkan took ownership of the fd on a successful import.
+                    std::mem::forget(fd);
+                    if let Err(e) =
+                        pipeline.submit(&user_data.gpu, src_image, src_memory, &user_data.luma)
+                    {
+                        eprintln!("nitwit: submitting the GPU mip chain failed: {e:#}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("nitwit: importing the captured frame into Vulkan failed: {e:#}")
+                }
+            }
+        })
+        .register()?;
+
+    let dmabuf_bytes = spa::pod::serialize::PodSerializer::serialize(
+        std::io::Cursor::new(Vec::new()),
+        &spa::pod::Value::Object(video_format_offer(true)),
+    )?
+    .0
+    .into_inner();
+    let memory_bytes = spa::pod::serialize::PodSerializer::serialize(
+        std::io::Cursor::new(Vec::new()),
+        &spa::pod::Value::Object(video_format_offer(false)),
+    )?
+    .0
+    .into_inner();
+    let mut params = [
+        Pod::from_bytes(&dmabuf_bytes).unwrap(),
+        Pod::from_bytes(&memory_bytes).unwrap(),
+    ];
+
+    stream.connect(
+        spa::utils::Direction::Input,
+        Some(session.node_id),
+        pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
+        &mut params,
+    )?;
+
+    // Runs forever — this is the background thread's entire job from here on.
+    mainloop.run();
+    Ok(())
+}
+
+fn import_dmabuf(
+    gpu: &GpuContext,
+    pipeline: &MipPipeline,
+    fd: RawFd,
+    offset: u32,
+    size: u32,
+    stride: i32,
+    modifier: u64,
+) -> Result<(vk::Image, vk::DeviceMemory)> {
+    let device = &gpu.device;
+    let plane_layout = vk::SubresourceLayout::default()
+        .offset(offset as u64)
+        .size(size as u64)
+        .row_pitch(stride as u64);
+    let is_explicit_modifier = modifier != DRM_FORMAT_MOD_INVALID as u64;
+    let mut drm_modifier_info = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
+        .drm_format_modifier(modifier)
+        .plane_layouts(std::slice::from_ref(&plane_layout));
+    let mut external_memory_info = vk::ExternalMemoryImageCreateInfo::default()
+        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let mut image_create_info = vk::ImageCreateInfo::default()
+        .push_next(&mut external_memory_info)
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(pipeline.format)
+        .extent(pipeline.extent)
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(if is_explicit_modifier {
+            vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT
+        } else {
+            vk::ImageTiling::LINEAR
+        })
+        .usage(vk::ImageUsageFlags::TRANSFER_SRC)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    if is_explicit_modifier {
+        image_create_info = image_create_info.push_next(&mut drm_modifier_info);
+    }
+    let image = unsafe { device.create_image(&image_create_info, None)? };
+
+    let image_requirements_info = vk::ImageMemoryRequirementsInfo2::default().image(image);
+    let mut requirements2 = vk::MemoryRequirements2::default();
+    unsafe { device.get_image_memory_requirements2(&image_requirements_info, &mut requirements2) };
+    let memory_type_index = gpu.find_memory_type(
+        requirements2.memory_requirements.memory_type_bits,
+        vk::MemoryPropertyFlags::empty(),
+    )?;
+
+    // `fd` is caller-owned (an `OwnedFd` it hasn't forgotten yet) until this
+    // import actually succeeds, at which point Vulkan takes ownership of it
+    // and the caller must forget it instead of letting it close normally.
+    let mut import_info = vk::ImportMemoryFdInfoKHR::default()
+        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+        .fd(fd);
+    let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().image(image);
+    let allocate_info = vk::MemoryAllocateInfo::default()
+        .allocation_size(requirements2.memory_requirements.size)
+        .memory_type_index(memory_type_index)
+        .push_next(&mut import_info)
+        .push_next(&mut dedicated_info);
+    let memory = match unsafe { device.allocate_memory(&allocate_info, None) } {
+        Ok(memory) => memory,
+        Err(e) => {
+            unsafe { device.destroy_image(image, None) };
+            return Err(e.into());
+        }
+    };
+    if let Err(e) = unsafe { device.bind_image_memory(image, memory, 0) } {
+        unsafe {
+            device.free_memory(memory, None);
+            device.destroy_image(image, None);
+        }
+        return Err(e.into());
+    }
+    Ok((image, memory))
+}
