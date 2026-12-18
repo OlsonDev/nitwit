@@ -1,0 +1,20 @@
+[package]
+name = "nitwit-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "nitwit_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nitwit-daemon"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+zbus = { workspace = true }
+nitwit-common = { path = "../common" }
+v4l = "0.14"
+tempfile = "3"

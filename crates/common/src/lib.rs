@@ -1,0 +1,185 @@
+//! Shared config/paths used by the daemon, tray icon, and debug UI.
+//!
+//! Settings live in a plain KDE-style ini file, same format and location KDE
+//! apps normally use (`~/.config/nitwitrc`), so the daemon can watch it and
+//! react live when the tray or debug UI changes a value — no IPC needed, the
+//! file *is* the shared state.
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use ini::Ini;
+
+/// All the user-tunable knobs, plus the fixed timing constants that aren't
+/// meant to be user-facing (yet) but live here so every binary agrees on them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Config {
+    /// Master on/off switch for the whole auto-dim behavior.
+    pub enabled: bool,
+    /// Never auto-dim below this fraction of max panel brightness.
+    pub min_brightness_frac: f64,
+    /// Never auto-dim above this fraction (normally 1.0).
+    pub max_brightness_frac: f64,
+    /// Overall bias: 1.0 = normal, lower = generally dimmer, higher = generally
+    /// brighter, for a temporary "I want it dimmer for a while" override.
+    pub bias: f64,
+    /// Smoothing factor per sample, toward the new target (0..1, higher = snappier).
+    pub ema_alpha: f64,
+    pub ac_interval_ms: u64,
+    pub battery_interval_normal_ms: u64,
+    pub battery_interval_low_ms: u64,
+    pub battery_low_pct: f64,
+    pub low_battery_sleep_pct: f64,
+    pub resume_pct: f64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_brightness_frac: 0.15,
+            max_brightness_frac: 1.0,
+            bias: 1.0,
+            ema_alpha: 0.3,
+            ac_interval_ms: 5_000,
+            battery_interval_normal_ms: 20_000,
+            battery_interval_low_ms: 45_000,
+            battery_low_pct: 50.0,
+            low_battery_sleep_pct: 20.0,
+            resume_pct: 30.0,
+        }
+    }
+}
+
+const SECTION: &str = "General";
+
+impl Config {
+    /// `~/.config/nitwitrc`, matching KDE's own config-file convention.
+    pub fn path() -> Result<PathBuf> {
+        let dir = dirs::config_dir().context("no config dir (HOME/XDG_CONFIG_HOME unset)")?;
+        Ok(dir.join("nitwitrc"))
+    }
+
+    /// Loads the config file if present; falls back to defaults for any key
+    /// that's missing or fails to parse, rather than refusing to start.
+    pub fn load() -> Result<Self> {
+        let path = Self::path()?;
+        let defaults = Self::default();
+        let Ok(ini) = Ini::load_from_file(&path) else {
+            return Ok(defaults);
+        };
+        let section = ini.section(Some(SECTION));
+        let get = |key: &str, fallback: f64| -> f64 {
+            section
+                .and_then(|s| s.get(key))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(fallback)
+        };
+        let get_u64 = |key: &str, fallback: u64| -> u64 {
+            section
+                .and_then(|s| s.get(key))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(fallback)
+        };
+        let get_bool = |key: &str, fallback: bool| -> bool {
+            section
+                .and_then(|s| s.get(key))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(fallback)
+        };
+        Ok(Self {
+            enabled: get_bool("enabled", defaults.enabled),
+            min_brightness_frac: get("min_brightness_frac", defaults.min_brightness_frac),
+            max_brightness_frac: get("max_brightness_frac", defaults.max_brightness_frac),
+            bias: get("bias", defaults.bias),
+            ema_alpha: get("ema_alpha", defaults.ema_alpha),
+            ac_interval_ms: get_u64("ac_interval_ms", defaults.ac_interval_ms),
+            battery_interval_normal_ms: get_u64(
+                "battery_interval_normal_ms",
+                defaults.battery_interval_normal_ms,
+            ),
+            battery_interval_low_ms: get_u64(
+                "battery_interval_low_ms",
+                defaults.battery_interval_low_ms,
+            ),
+            battery_low_pct: get("battery_low_pct", defaults.battery_low_pct),
+            low_battery_sleep_pct: get("low_battery_sleep_pct", defaults.low_battery_sleep_pct),
+            resume_pct: get("resume_pct", defaults.resume_pct),
+        })
+    }
+
+    /// Writes the config back out, e.g. after the tray or debug UI changes a
+    /// slider. The daemon picks this up via `watch` rather than polling.
+    pub fn save(&self) -> Result<()> {
+        let path = Self::path()?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut ini = Ini::new();
+        ini.with_section(Some(SECTION))
+            .set("enabled", self.enabled.to_string())
+            .set("min_brightness_frac", self.min_brightness_frac.to_string())
+            .set("max_brightness_frac", self.max_brightness_frac.to_string())
+            .set("bias", self.bias.to_string())
+            .set("ema_alpha", self.ema_alpha.to_string())
+            .set("ac_interval_ms", self.ac_interval_ms.to_string())
+            .set(
+                "battery_interval_normal_ms",
+                self.battery_interval_normal_ms.to_string(),
+            )
+            .set(
+                "battery_interval_low_ms",
+                self.battery_interval_low_ms.to_string(),
+            )
+            .set("battery_low_pct", self.battery_low_pct.to_string())
+            .set(
+                "low_battery_sleep_pct",
+                self.low_battery_sleep_pct.to_string(),
+            )
+            .set("resume_pct", self.resume_pct.to_string());
+        ini.write_to_file(&path)
+            .with_context(|| format!("writing {}", path.display()))
+    }
+
+    /// Watches the config file for changes (e.g. the tray or debug UI calling
+    /// `save`) and invokes `on_change` with the freshly reloaded config each
+    /// time. Runs the watcher on its own thread; drop the returned guard to
+    /// stop it.
+    pub fn watch(mut on_change: impl FnMut(Config) + Send + 'static) -> Result<ConfigWatcher> {
+        use notify::{RecursiveMode, Watcher};
+
+        let path = Self::path()?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if !path.exists() {
+            Self::default().save()?;
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut watcher = notify::recommended_watcher(tx)?;
+        watcher.watch(&path, RecursiveMode::NonRecursive)?;
+
+        let handle = std::thread::spawn(move || {
+            for event in rx {
+                if event.is_ok() {
+                    if let Ok(cfg) = Config::load() {
+                        on_change(cfg);
+                    }
+                }
+            }
+        });
+
+        Ok(ConfigWatcher {
+            _watcher: watcher,
+            _handle: handle,
+        })
+    }
+}
+
+/// Keeps the config file watcher (and its background thread) alive. Drop to
+/// stop watching.
+pub struct ConfigWatcher {
+    _watcher: notify::RecommendedWatcher,
+    _handle: std::thread::JoinHandle<()>,
+}

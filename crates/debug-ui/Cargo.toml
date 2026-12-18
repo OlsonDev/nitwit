@@ -1,0 +1,15 @@
+[package]
+name = "nitwit-debug-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nitwit-debug-ui"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+nitwit-common = { path = "../common" }
+eframe = "0.28"
+egui = "0.28"
