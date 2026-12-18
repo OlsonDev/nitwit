@@ -1,6 +1,8 @@
-//! Connects to the PipeWire node the portal gave us and prints whatever
-//! format gets negotiated, then dumps info about the first few real frames.
-//! No dmabuf/GPU import yet — this just proves frames flow at all.
+//! Connects to the PipeWire node the portal gave us, negotiates a
+//! dmabuf-backed video format (falling back to a plain memory buffer if
+//! the source can't do dmabuf), and prints the fd + metadata of the first
+//! few real frames. No Vulkan/EGL import yet — this just proves the
+//! compositor will actually hand us a GPU-resident buffer.
 //!
 //! Run with `cargo run -p nitwit-daemon --example pipewire_test`.
 //! **Shows the screen-picker dialog — pick a screen and confirm.**
@@ -10,8 +12,73 @@ use pw::spa;
 use spa::param::format::{FormatProperties, MediaSubtype, MediaType};
 use spa::param::format_utils;
 use spa::param::video::{VideoFormat, VideoInfoRaw};
-use spa::pod::{object, property, Pod};
-use spa::utils::{Fraction, Rectangle};
+use spa::pod::{object, property, Object, Pod, Property, PropertyFlags};
+use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Rectangle};
+
+/// "Any modifier is fine, you decide" — the standard way to ask for a
+/// dmabuf without pinning down a specific tiling/compression layout.
+/// `DONT_FIXATE` tells the allocator it's free to pick; the real modifier
+/// comes back in the negotiated format, not chosen by us.
+const DRM_FORMAT_MOD_INVALID: i64 = 0x00ff_ffff_ffff_ffffu64 as i64;
+
+/// Builds a raw-video `EnumFormat` offer. With `with_dmabuf_modifier`, adds
+/// a `VideoModifier` property so the allocator knows a dmabuf is welcome;
+/// omitting it (as the plain-memory fallback does) means "don't even
+/// consider dmabuf for this offer" — PipeWire falls back to a mapped
+/// memory buffer, which is what worked before this change.
+fn video_format_offer(with_dmabuf_modifier: bool) -> Object {
+    let mut obj = object!(
+        spa::utils::SpaTypes::ObjectParamFormat,
+        spa::param::ParamType::EnumFormat,
+        property!(FormatProperties::MediaType, Id, MediaType::Video),
+        property!(FormatProperties::MediaSubtype, Id, MediaSubtype::Raw),
+        property!(
+            FormatProperties::VideoFormat,
+            Choice,
+            Enum,
+            Id,
+            VideoFormat::RGB,
+            VideoFormat::RGB,
+            VideoFormat::RGBA,
+            VideoFormat::RGBx,
+            VideoFormat::BGRx,
+            VideoFormat::YUY2,
+            VideoFormat::I420,
+        ),
+        property!(
+            FormatProperties::VideoSize,
+            Choice,
+            Range,
+            Rectangle,
+            Rectangle { width: 1920, height: 1080 },
+            Rectangle { width: 1, height: 1 },
+            Rectangle { width: 8192, height: 8192 }
+        ),
+        property!(
+            FormatProperties::VideoFramerate,
+            Choice,
+            Range,
+            Fraction,
+            Fraction { num: 60, denom: 1 },
+            Fraction { num: 0, denom: 1 },
+            Fraction { num: 1000, denom: 1 }
+        ),
+    );
+    if with_dmabuf_modifier {
+        obj.properties.push(Property {
+            key: FormatProperties::VideoModifier.as_raw(),
+            flags: PropertyFlags::MANDATORY | PropertyFlags::DONT_FIXATE,
+            value: spa::pod::Value::Choice(spa::pod::ChoiceValue::Long(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Enum {
+                    default: DRM_FORMAT_MOD_INVALID,
+                    alternatives: vec![DRM_FORMAT_MOD_INVALID],
+                },
+            ))),
+        });
+    }
+    obj
+}
 
 struct UserData {
     format: VideoInfoRaw,
@@ -81,14 +148,20 @@ fn main() -> anyhow::Result<()> {
             let datas = buffer.datas_mut();
             if let Some(data) = datas.first() {
                 let size = data.chunk().size();
-                let has_fd = data.as_raw().type_ == spa::sys::SPA_DATA_DmaBuf;
-                println!(
-                    "frame {}: {} bytes, chunk type {:?}, is_dmabuf={}",
-                    user_data.frames_seen,
-                    size,
-                    data.as_raw().type_,
-                    has_fd,
-                );
+                let is_dmabuf = data.as_raw().type_ == spa::sys::SPA_DATA_DmaBuf;
+                if is_dmabuf {
+                    println!(
+                        "frame {}: {} bytes, dmabuf fd={}",
+                        user_data.frames_seen,
+                        size,
+                        data.as_raw().fd,
+                    );
+                } else {
+                    println!(
+                        "frame {}: {} bytes, plain memory (no dmabuf)",
+                        user_data.frames_seen, size,
+                    );
+                }
             }
             user_data.frames_seen += 1;
             if user_data.frames_seen >= 5 {
@@ -100,52 +173,26 @@ fn main() -> anyhow::Result<()> {
         })
         .register()?;
 
-    // Offer: raw video, a handful of common packed-32bpp formats, any size,
-    // any framerate — let the compositor's actual output dictate specifics.
-    let obj = object!(
-        spa::utils::SpaTypes::ObjectParamFormat,
-        spa::param::ParamType::EnumFormat,
-        property!(FormatProperties::MediaType, Id, MediaType::Video),
-        property!(FormatProperties::MediaSubtype, Id, MediaSubtype::Raw),
-        property!(
-            FormatProperties::VideoFormat,
-            Choice,
-            Enum,
-            Id,
-            VideoFormat::RGB,
-            VideoFormat::RGB,
-            VideoFormat::RGBA,
-            VideoFormat::RGBx,
-            VideoFormat::BGRx,
-            VideoFormat::YUY2,
-            VideoFormat::I420,
-        ),
-        property!(
-            FormatProperties::VideoSize,
-            Choice,
-            Range,
-            Rectangle,
-            Rectangle { width: 1920, height: 1080 },
-            Rectangle { width: 1, height: 1 },
-            Rectangle { width: 8192, height: 8192 }
-        ),
-        property!(
-            FormatProperties::VideoFramerate,
-            Choice,
-            Range,
-            Fraction,
-            Fraction { num: 60, denom: 1 },
-            Fraction { num: 0, denom: 1 },
-            Fraction { num: 1000, denom: 1 }
-        ),
-    );
-    let bytes = spa::pod::serialize::PodSerializer::serialize(
+    // Offer dmabuf first (preferred — zero-copy, GPU-resident) and plain
+    // memory second (fallback — what we had working before this change).
+    // PipeWire tries offers in order and uses the first the source can
+    // actually satisfy.
+    let dmabuf_bytes = spa::pod::serialize::PodSerializer::serialize(
         std::io::Cursor::new(Vec::new()),
-        &spa::pod::Value::Object(obj),
+        &spa::pod::Value::Object(video_format_offer(true)),
     )?
     .0
     .into_inner();
-    let mut params = [Pod::from_bytes(&bytes).unwrap()];
+    let memory_bytes = spa::pod::serialize::PodSerializer::serialize(
+        std::io::Cursor::new(Vec::new()),
+        &spa::pod::Value::Object(video_format_offer(false)),
+    )?
+    .0
+    .into_inner();
+    let mut params = [
+        Pod::from_bytes(&dmabuf_bytes).unwrap(),
+        Pod::from_bytes(&memory_bytes).unwrap(),
+    ];
 
     stream.connect(
         spa::utils::Direction::Input,
