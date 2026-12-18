@@ -7,6 +7,7 @@
 //! for. At the ~5fps this is sampled, that's effectively free on CPU.
 
 use anyhow::{Context, Result};
+use nitwit_common::GrayThumb;
 use v4l::buffer::Type;
 use v4l::io::mmap::Stream as MmapStream;
 use v4l::io::traits::CaptureStream;
@@ -127,6 +128,69 @@ pub fn sample_luma_fresh() -> Result<f64> {
     let mut stream =
         MmapStream::with_buffers(&dev, Type::VideoCapture, 4).context("starting webcam stream")?;
     sample_luma(&mut stream)
+}
+
+/// Debug-only: builds a software box-filter averaging pyramid from one fresh
+/// webcam frame, down to 1x1, and returns ~5 evenly-spaced stages of it as
+/// grayscale thumbnails — the same box-filter-averaging idea as the screen's
+/// GPU mip chain, just done on the CPU since this buffer never touches the
+/// GPU. Nothing in the production ambient-light path (`sample_luma`,
+/// `sample_luma_fresh`) calls this — it costs real CPU time to build the
+/// whole pyramid instead of just summing, so it only runs when the debug UI
+/// actually asks for it.
+pub fn capture_debug_pyramid() -> Result<Vec<GrayThumb>> {
+    let dev = Device::new(0).context("opening /dev/video0")?;
+    configure(&dev)?;
+    let mut stream =
+        MmapStream::with_buffers(&dev, Type::VideoCapture, 4).context("starting webcam stream")?;
+    let (buf, _meta) = stream.next().context("reading webcam frame")?;
+
+    let mut level: Vec<u8> = buf.chunks_exact(2).map(|pair| pair[0]).collect();
+    let (mut w, mut h) = (WIDTH, HEIGHT);
+
+    let mut chain = vec![GrayThumb {
+        width: w,
+        height: h,
+        pixels: level.clone(),
+    }];
+    while w > 1 || h > 1 {
+        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+        let mut next = vec![0u8; (nw * nh) as usize];
+        for y in 0..nh {
+            for x in 0..nw {
+                let (x0, y0) = ((x * 2).min(w - 1), (y * 2).min(h - 1));
+                let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+                let sum = level[(y0 * w + x0) as usize] as u32
+                    + level[(y0 * w + x1) as usize] as u32
+                    + level[(y1 * w + x0) as usize] as u32
+                    + level[(y1 * w + x1) as usize] as u32;
+                next[(y * nw + x) as usize] = (sum / 4) as u8;
+            }
+        }
+        level = next;
+        w = nw;
+        h = nh;
+        chain.push(GrayThumb {
+            width: w,
+            height: h,
+            pixels: level.clone(),
+        });
+    }
+
+    Ok(pick_evenly_spaced(chain, 5))
+}
+
+/// Picks up to `count` evenly-spaced entries from `chain`, always keeping the
+/// first (full-res) and last (1x1) stages.
+fn pick_evenly_spaced(chain: Vec<GrayThumb>, count: usize) -> Vec<GrayThumb> {
+    let n = chain.len();
+    if n <= count {
+        return chain;
+    }
+    (0..count)
+        .map(|i| i * (n - 1) / (count - 1))
+        .map(|idx| chain[idx].clone())
+        .collect()
 }
 
 /// Opens the webcam and starts a stream that stays alive across repeated

@@ -183,3 +183,14 @@ pub struct ConfigWatcher {
     _watcher: notify::RecommendedWatcher,
     _handle: std::thread::JoinHandle<()>,
 }
+
+/// One stage of a brightness-averaging pyramid (webcam or screen), as a
+/// single-channel grayscale image — for the debug UI to display, not for any
+/// brightness computation itself.
+#[derive(Debug, Clone)]
+pub struct GrayThumb {
+    pub width: u32,
+    pub height: u32,
+    /// Row-major, one byte per pixel.
+    pub pixels: Vec<u8>,
+}

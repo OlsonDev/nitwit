@@ -2498,6 +2498,7 @@ dependencies = [
  "eframe",
  "egui",
  "nitwit-common",
+ "nitwit-daemon",
 ]
 
 [[package]]
