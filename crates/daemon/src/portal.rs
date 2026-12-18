@@ -27,6 +27,14 @@ pub struct ScreenCastSession {
     pub session_handle: OwnedObjectPath,
     pub node_id: u32,
     pub pipewire_fd: OwnedFd,
+    /// Kept alive deliberately: the portal ties the ScreenCast session's
+    /// (and its PipeWire source's) lifetime to *this* D-Bus connection.
+    /// Drop it and the portal tears the session down — even though the
+    /// separate PipeWire socket (`pipewire_fd`) stays open and looks fine,
+    /// so the stream just negotiates forever and never completes. Confirmed
+    /// by comparing against a reference implementation that keeps its own
+    /// D-Bus connection alive for the process's lifetime.
+    _conn: Connection,
 }
 
 fn unique_token(prefix: &str) -> String {
@@ -179,5 +187,6 @@ pub fn start_session() -> Result<ScreenCastSession> {
         session_handle,
         node_id,
         pipewire_fd: fd.into(),
+        _conn: conn,
     })
 }
