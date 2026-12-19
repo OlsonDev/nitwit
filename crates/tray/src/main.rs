@@ -252,8 +252,21 @@ fn open_debug_ui() {
         eprintln!("nitwit-tray: executable path has no parent directory");
         return;
     };
-    if let Err(e) = std::process::Command::new(dir.join("nitwit-debug-ui")).spawn() {
-        eprintln!("nitwit-tray: failed to launch debug UI: {e:#}");
+    match std::process::Command::new(dir.join("nitwit-debug-ui")).spawn() {
+        Ok(mut child) => {
+            // Dropping a `Child` doesn't reap it — without this, every
+            // redundant launch (the tray's own single-instance handoff: a
+            // click while the window is already open just asks it to show
+            // itself and exits right away) would leave a permanent zombie
+            // behind for as long as the tray keeps running, since nothing
+            // else ever calls `wait` on it. A short-lived thread per spawn
+            // is simplest here; these launches are rare (user clicks), not
+            // a hot path worth pooling.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(e) => eprintln!("nitwit-tray: failed to launch debug UI: {e:#}"),
     }
 }
 
