@@ -36,38 +36,40 @@ use crate::suspend;
 
 const DRM_FORMAT_MOD_INVALID: i64 = 0x00ff_ffff_ffff_ffffu64 as i64;
 
-/// How many stages of the mip chain to expose as debug thumbnails, and how
+/// How many stages of the mip chain to expose as captured-brightness
+/// thumbnails, and how
 /// large each one gets (long edge, aspect-preserved).
-const DEBUG_THUMB_MAX_DIM: u32 = 160;
+const CAPTURED_BRIGHTNESS_THUMB_MAX_DIM: u32 = 160;
 
 /// A running capture session. Dropping this has no effect on the background
 /// thread (it runs for the process's lifetime, like the daemon itself) — it
 /// only exists to hand out [`content_luma`](Self::content_luma) reads.
 pub struct LiveScreenCapture {
     luma: Arc<AtomicU64>,
-    debug_thumbs: Arc<Mutex<Vec<GrayThumb>>>,
-    debug_enabled: Arc<AtomicBool>,
+    captured_brightness_thumbs: Arc<Mutex<Vec<GrayThumb>>>,
+    captured_brightness_enabled: Arc<AtomicBool>,
 }
 
 impl LiveScreenCapture {
     /// Starts the portal/PipeWire/Vulkan pipeline on a background thread and
-    /// waits for the format to be negotiated before returning. The debug
-    /// thumbnail slots exist from the start (they're tiny), but the extra
+    /// waits for the format to be negotiated before returning. The
+    /// captured-brightness thumbnail slots exist from the start (they're
+    /// tiny), but the extra
     /// blits/readback to fill them only happen once something calls
-    /// [`set_debug_enabled(true)`](Self::set_debug_enabled) — by default this
+    /// [`set_captured_brightness_enabled(true)`](Self::set_captured_brightness_enabled) — by default this
     /// is the fast production path: only the final 1x1 texel is read back.
     ///
     /// **Shows the screen-share picker dialog the first time it runs** — the
     /// caller must warn the user before calling this.
     pub fn start() -> Result<Self> {
         let luma = Arc::new(AtomicU64::new(f64::to_bits(128.0)));
-        let debug_thumbs = Arc::new(Mutex::new(Vec::new()));
-        let debug_enabled = Arc::new(AtomicBool::new(false));
+        let captured_brightness_thumbs = Arc::new(Mutex::new(Vec::new()));
+        let captured_brightness_enabled = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
 
         let thread_luma = Arc::clone(&luma);
-        let thread_thumbs = Arc::clone(&debug_thumbs);
-        let thread_enabled = Arc::clone(&debug_enabled);
+        let thread_thumbs = Arc::clone(&captured_brightness_thumbs);
+        let thread_enabled = Arc::clone(&captured_brightness_enabled);
         std::thread::Builder::new()
             .name("nitwit-screen-capture".into())
             .spawn(move || {
@@ -86,8 +88,8 @@ impl LiveScreenCapture {
 
         Ok(Self {
             luma,
-            debug_thumbs,
-            debug_enabled,
+            captured_brightness_thumbs,
+            captured_brightness_enabled,
         })
     }
 
@@ -98,17 +100,17 @@ impl LiveScreenCapture {
         f64::from_bits(self.luma.load(Ordering::Relaxed))
     }
 
-    /// Turns the extra debug-thumbnail extraction on or off. Takes effect on
+    /// Turns the extra captured-brightness-thumbnail extraction on or off. Takes effect on
     /// the next captured frame.
-    pub fn set_debug_enabled(&self, enabled: bool) {
-        self.debug_enabled.store(enabled, Ordering::Relaxed);
+    pub fn set_captured_brightness_enabled(&self, enabled: bool) {
+        self.captured_brightness_enabled.store(enabled, Ordering::Relaxed);
     }
 
     /// The most recent mip-chain thumbnails, first (full-res) to last (1x1).
-    /// Empty until debug extraction has been enabled and a frame has made it
+    /// Empty until captured-brightness extraction has been enabled and a frame has made it
     /// through since.
-    pub fn debug_thumbnails(&self) -> Vec<GrayThumb> {
-        self.debug_thumbs.lock().unwrap().clone()
+    pub fn captured_brightness_thumbnails(&self) -> Vec<GrayThumb> {
+        self.captured_brightness_thumbs.lock().unwrap().clone()
     }
 }
 
@@ -289,8 +291,8 @@ unsafe fn find_intel_physical_device(instance: &ash::Instance) -> Result<vk::Phy
     anyhow::bail!("no Intel GPU found among Vulkan physical devices")
 }
 
-/// One mip-chain stage copied out at a small, fixed size for debug display.
-struct DebugSlot {
+/// One mip-chain stage copied out at a small, fixed size for captured-brightness display.
+struct CapturedBrightnessSlot {
     level: u32,
     extent: vk::Extent3D,
     image: vk::Image,
@@ -311,13 +313,13 @@ struct MipPipeline {
     _readback_memory: vk::DeviceMemory,
     readback_ptr: *mut u8,
     readback_layout: vk::SubresourceLayout,
-    debug_slots: Vec<DebugSlot>,
-    debug_thumbs: Arc<Mutex<Vec<GrayThumb>>>,
-    debug_enabled: Arc<AtomicBool>,
+    captured_brightness_slots: Vec<CapturedBrightnessSlot>,
+    captured_brightness_thumbs: Arc<Mutex<Vec<GrayThumb>>>,
+    captured_brightness_enabled: Arc<AtomicBool>,
     command_buffer: vk::CommandBuffer,
     fence: vk::Fence,
     first_frame: bool,
-    debug_first_frame: bool,
+    captured_brightness_first_frame: bool,
 }
 
 impl MipPipeline {
@@ -326,8 +328,8 @@ impl MipPipeline {
         format: vk::Format,
         width: u32,
         height: u32,
-        debug_thumbs: Arc<Mutex<Vec<GrayThumb>>>,
-        debug_enabled: Arc<AtomicBool>,
+        captured_brightness_thumbs: Arc<Mutex<Vec<GrayThumb>>>,
+        captured_brightness_enabled: Arc<AtomicBool>,
     ) -> Result<Self> {
         let device = &gpu.device;
         let extent = vk::Extent3D {
@@ -423,7 +425,7 @@ impl MipPipeline {
             )?
         } as *mut u8;
 
-        let debug_slots = nitwit_common::pick_debug_levels(levels)
+        let captured_brightness_slots = nitwit_common::pick_captured_brightness_levels(levels)
             .into_iter()
             .map(|level| {
                 let native = vk::Extent3D {
@@ -431,7 +433,7 @@ impl MipPipeline {
                     height: (height >> level).max(1),
                     depth: 1,
                 };
-                let (tw, th) = fit_within(native.width, native.height, DEBUG_THUMB_MAX_DIM);
+                let (tw, th) = fit_within(native.width, native.height, CAPTURED_BRIGHTNESS_THUMB_MAX_DIM);
                 let extent = vk::Extent3D {
                     width: tw,
                     height: th,
@@ -480,7 +482,7 @@ impl MipPipeline {
                 let ptr = unsafe {
                     device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?
                 } as *mut u8;
-                Ok(DebugSlot {
+                Ok(CapturedBrightnessSlot {
                     level,
                     extent,
                     image,
@@ -511,13 +513,13 @@ impl MipPipeline {
             _readback_memory: readback_memory,
             readback_ptr,
             readback_layout,
-            debug_slots,
-            debug_thumbs,
-            debug_enabled,
+            captured_brightness_slots,
+            captured_brightness_thumbs,
+            captured_brightness_enabled,
             command_buffer,
             fence,
             first_frame: true,
-            debug_first_frame: true,
+            captured_brightness_first_frame: true,
         })
     }
 
@@ -706,12 +708,12 @@ impl MipPipeline {
         }
 
         // Every mip level is TRANSFER_SRC_OPTIMAL at this point — pull out
-        // the chosen debug levels into their own small, fixed-size images,
+        // the chosen captured-brightness levels into their own small, fixed-size images,
         // but only when something actually wants to see them.
-        let debug_enabled = self.debug_enabled.load(Ordering::Relaxed);
-        if debug_enabled {
-            for slot in &self.debug_slots {
-                let (slot_old_layout, slot_old_access) = if self.debug_first_frame {
+        let captured_brightness_enabled = self.captured_brightness_enabled.load(Ordering::Relaxed);
+        if captured_brightness_enabled {
+            for slot in &self.captured_brightness_slots {
+                let (slot_old_layout, slot_old_access) = if self.captured_brightness_first_frame {
                     (vk::ImageLayout::UNDEFINED, vk::AccessFlags::empty())
                 } else {
                     (vk::ImageLayout::GENERAL, vk::AccessFlags::HOST_READ)
@@ -874,9 +876,9 @@ impl MipPipeline {
         let value = 0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64;
         luma.store(value.to_bits(), Ordering::Relaxed);
 
-        if debug_enabled {
+        if captured_brightness_enabled {
             let thumbs = self
-                .debug_slots
+                .captured_brightness_slots
                 .iter()
                 .map(|slot| {
                     let width = slot.extent.width;
@@ -910,8 +912,8 @@ impl MipPipeline {
                     }
                 })
                 .collect();
-            *self.debug_thumbs.lock().unwrap() = thumbs;
-            self.debug_first_frame = false;
+            *self.captured_brightness_thumbs.lock().unwrap() = thumbs;
+            self.captured_brightness_first_frame = false;
         }
 
         unsafe {
@@ -932,8 +934,8 @@ struct UserData<'g> {
     gpu: &'g GpuContext,
     pipeline: Option<MipPipeline>,
     luma: Arc<AtomicU64>,
-    debug_thumbs: Arc<Mutex<Vec<GrayThumb>>>,
-    debug_enabled: Arc<AtomicBool>,
+    captured_brightness_thumbs: Arc<Mutex<Vec<GrayThumb>>>,
+    captured_brightness_enabled: Arc<AtomicBool>,
     ready_tx: Option<mpsc::Sender<Result<()>>>,
 }
 
@@ -950,8 +952,8 @@ struct UserData<'g> {
 /// don't block anything.
 fn run(
     luma: Arc<AtomicU64>,
-    debug_thumbs: Arc<Mutex<Vec<GrayThumb>>>,
-    debug_enabled: Arc<AtomicBool>,
+    captured_brightness_thumbs: Arc<Mutex<Vec<GrayThumb>>>,
+    captured_brightness_enabled: Arc<AtomicBool>,
     ready_tx: mpsc::Sender<Result<()>>,
 ) -> Result<()> {
     let gpu = GpuContext::new()?;
@@ -967,8 +969,8 @@ fn run(
         let (result, rx) = run_session(
             &gpu,
             &luma,
-            &debug_thumbs,
-            &debug_enabled,
+            &captured_brightness_thumbs,
+            &captured_brightness_enabled,
             &mut ready_tx,
             resume_rx,
         );
@@ -998,8 +1000,8 @@ fn run(
 fn run_session(
     gpu: &GpuContext,
     luma: &Arc<AtomicU64>,
-    debug_thumbs: &Arc<Mutex<Vec<GrayThumb>>>,
-    debug_enabled: &Arc<AtomicBool>,
+    captured_brightness_thumbs: &Arc<Mutex<Vec<GrayThumb>>>,
+    captured_brightness_enabled: &Arc<AtomicBool>,
     ready_tx: &mut Option<mpsc::Sender<Result<()>>>,
     resume_rx: pw::channel::Receiver<()>,
 ) -> (Result<()>, pw::channel::Receiver<()>) {
@@ -1029,7 +1031,7 @@ fn run_session(
         })
     };
 
-    let result = run_stream(gpu, luma, debug_thumbs, debug_enabled, ready_tx, &mainloop, session);
+    let result = run_stream(gpu, luma, captured_brightness_thumbs, captured_brightness_enabled, ready_tx, &mainloop, session);
     (result, attached_resume.deattach())
 }
 
@@ -1039,8 +1041,8 @@ fn run_session(
 fn run_stream(
     gpu: &GpuContext,
     luma: &Arc<AtomicU64>,
-    debug_thumbs: &Arc<Mutex<Vec<GrayThumb>>>,
-    debug_enabled: &Arc<AtomicBool>,
+    captured_brightness_thumbs: &Arc<Mutex<Vec<GrayThumb>>>,
+    captured_brightness_enabled: &Arc<AtomicBool>,
     ready_tx: &mut Option<mpsc::Sender<Result<()>>>,
     mainloop: &pw::main_loop::MainLoopRc,
     session: portal::ScreenCastSession,
@@ -1101,8 +1103,8 @@ fn run_stream(
         gpu,
         pipeline: None,
         luma: Arc::clone(luma),
-        debug_thumbs: Arc::clone(debug_thumbs),
-        debug_enabled: Arc::clone(debug_enabled),
+        captured_brightness_thumbs: Arc::clone(captured_brightness_thumbs),
+        captured_brightness_enabled: Arc::clone(captured_brightness_enabled),
         ready_tx: ready_tx.take(),
     };
 
@@ -1156,8 +1158,8 @@ fn run_stream(
                 vk_format,
                 size.width,
                 size.height,
-                Arc::clone(&user_data.debug_thumbs),
-                Arc::clone(&user_data.debug_enabled),
+                Arc::clone(&user_data.captured_brightness_thumbs),
+                Arc::clone(&user_data.captured_brightness_enabled),
             ) {
                 Ok(pipeline) => {
                     user_data.pipeline = Some(pipeline);

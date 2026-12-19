@@ -7,7 +7,7 @@
 //! Box-filter averaging is linear in R/G/B, so mipmapping the color image
 //! directly and computing luma from the final texel gives the same number
 //! as converting to luma first and mipmapping that (what the daemon will
-//! eventually do, to also expose intermediate levels for the debug UI).
+//! eventually do, to also expose intermediate levels for the app window).
 //!
 //! Run with `cargo run -p nitwit-daemon --example mip_average`.
 //! **Shows the screen-picker dialog — pick a screen and confirm.**

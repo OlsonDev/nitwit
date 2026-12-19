@@ -25,7 +25,7 @@ const OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
 /// rather than a key in `nitwit_common::Config`: it's an opaque portal
 /// credential, not a user-facing setting (nothing should show or let anyone
 /// edit it), and unlike that config it must *not* round-trip through the
-/// shared ini file the tray/debug UI watch for live changes.
+/// shared ini file the tray/app window watch for live changes.
 fn restore_token_path() -> Result<PathBuf> {
     let dir = dirs::config_dir().context("no config dir (HOME/XDG_CONFIG_HOME unset)")?;
     Ok(dir.join("nitwit-restore-token"))

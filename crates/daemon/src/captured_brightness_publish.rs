@@ -1,13 +1,13 @@
-//! Publishes a live debug snapshot (both brightness sources' value + their
-//! mip-chain thumbnails) into shared memory for a debug UI to read, and
-//! watches that same shared memory for a "someone's actually watching" flag
-//! set by the debug UI — only paying for the extra webcam/GPU work while
-//! that flag is set.
+//! Publishes a live captured-brightness snapshot (both brightness sources'
+//! value + their mip-chain thumbnails) into shared memory for the app window
+//! to read, and watches that same shared memory for a "someone's actually
+//! watching" flag set by the app window — only paying for the extra
+//! webcam/GPU work while that flag is set.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use nitwit_common::debug_shm::DebugShm;
+use nitwit_common::captured_brightness_shm::CapturedBrightnessShm;
 
 use crate::capture::LiveScreenCapture;
 use crate::webcam::AmbientFeed;
@@ -19,30 +19,32 @@ const POLL_INTERVAL: Duration = Duration::from_millis(150);
 /// reason to refuse to start.
 pub fn spawn(capture: Arc<LiveScreenCapture>, ambient: Arc<AmbientFeed>) {
     std::thread::Builder::new()
-        .name("nitwit-debug-publish".into())
+        .name("nitwit-captured-brightness-publish".into())
         .spawn(move || {
-            let shm = match DebugShm::open() {
+            let shm = match CapturedBrightnessShm::open() {
                 Ok(shm) => shm,
                 Err(e) => {
-                    eprintln!("nitwit: debug shared-memory unavailable, debug UI won't see live data: {e:#}");
+                    eprintln!(
+                        "nitwit: captured-brightness shared memory unavailable, app window won't see live data: {e:#}"
+                    );
                     return;
                 }
             };
 
             loop {
-                let requested = shm.debug_requested();
-                capture.set_debug_enabled(requested);
-                ambient.set_debug_enabled(requested);
+                let requested = shm.captured_brightness_requested();
+                capture.set_captured_brightness_enabled(requested);
+                ambient.set_captured_brightness_enabled(requested);
 
                 shm.write_snapshot(
                     ambient.luma(),
                     &ambient.thumbnails(),
                     capture.content_luma(),
-                    &capture.debug_thumbnails(),
+                    &capture.captured_brightness_thumbnails(),
                 );
 
                 std::thread::sleep(POLL_INTERVAL);
             }
         })
-        .expect("spawning debug-publish thread");
+        .expect("spawning captured-brightness-publish thread");
 }

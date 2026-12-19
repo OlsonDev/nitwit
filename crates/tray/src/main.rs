@@ -6,7 +6,7 @@ use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
 use ksni::{Icon, MenuItem, ToolTip, Tray};
 use nitwit_common::Config;
 
-/// Bias range for the right-click "Bias" submenu — matches the debug UI's
+/// Bias range for the right-click "Bias" submenu — matches the app window's
 /// bias slider (0.2..=1.5, 1.0 = normal).
 const BIAS_MIN: f64 = 0.2;
 const BIAS_MAX: f64 = 1.5;
@@ -86,7 +86,7 @@ impl Tray for NitwitTray {
     /// Primary activation — a single left click on most trays (confirmed
     /// against other tray apps on this system, not a double-click).
     fn activate(&mut self, _x: i32, _y: i32) {
-        open_debug_ui();
+        open_app_window();
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -94,7 +94,7 @@ impl Tray for NitwitTray {
         vec![
             StandardItem {
                 label: "Open Nitwit".into(),
-                activate: Box::new(|_: &mut Self| open_debug_ui()),
+                activate: Box::new(|_: &mut Self| open_app_window()),
                 ..Default::default()
             }
             .into(),
@@ -163,7 +163,7 @@ fn bias_item(value: f64) -> MenuItem<NitwitTray> {
 
 /// The "Brighter"/"Dimmer" submenus of absolute jump targets — the DBusMenu
 /// protocol the tray speaks has no continuous slider widget, so this is the
-/// closest stand-in for the debug UI's bias slider: a cluster of fine
+/// closest stand-in for the app window's bias slider: a cluster of fine
 /// 0.02-spaced values close to the current bias, for small adjustments,
 /// plus coarse 0.1-spaced values further out, for big jumps. Each submenu
 /// only lists values on its own side of `current` — the direction itself
@@ -232,15 +232,15 @@ fn bias_direction_submenu(current: f64, direction: BiasDirection) -> SubMenu<Nit
     }
 }
 
-/// Opens (or focuses) the debug/settings UI — used for both a left-click on
-/// the tray icon and the "Open Nitwit" menu item. Looks for it next to this
+/// Opens (or focuses) the app window — used for both a left-click on the
+/// tray icon and the "Open Nitwit" menu item. Looks for it next to this
 /// binary rather than assuming it's on `$PATH` — works whether both are
 /// installed together in `~/.local/bin` or just built side by side in
 /// `target/debug`. Always
 /// spawns unconditionally: if an instance is already running (even
 /// hidden), its own single-instance check notices, asks it to show itself,
 /// and this new process exits immediately — there's never a second window.
-fn open_debug_ui() {
+fn open_app_window() {
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(e) => {
@@ -252,7 +252,7 @@ fn open_debug_ui() {
         eprintln!("nitwit-tray: executable path has no parent directory");
         return;
     };
-    match std::process::Command::new(dir.join("nitwit-debug-ui")).spawn() {
+    match std::process::Command::new(dir.join("nitwit-app-window")).spawn() {
         Ok(mut child) => {
             // Dropping a `Child` doesn't reap it — without this, every
             // redundant launch (the tray's own single-instance handoff: a
@@ -266,7 +266,7 @@ fn open_debug_ui() {
                 let _ = child.wait();
             });
         }
-        Err(e) => eprintln!("nitwit-tray: failed to launch debug UI: {e:#}"),
+        Err(e) => eprintln!("nitwit-tray: failed to launch app window: {e:#}"),
     }
 }
 
@@ -277,7 +277,7 @@ fn main() -> anyhow::Result<()> {
     let handle = service.handle();
     service.spawn();
 
-    // React to external config changes (e.g. the debug UI editing a slider)
+    // React to external config changes (e.g. the app window editing a slider)
     // by refreshing the tray's own copy and icon.
     let _watcher = Config::watch(move |new_cfg| {
         handle.update(|tray: &mut NitwitTray| tray.config = new_cfg);

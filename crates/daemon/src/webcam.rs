@@ -119,9 +119,9 @@ unsafe fn sum_y_samples_avx2(buf: &[u8]) -> u64 {
 
 /// Grabs one frame using an already-open stream (the AC/"keep it open" path),
 /// and publishes it to `feed` — the single point where every frame this
-/// daemon ever reads passes through, so the debug pyramid ([`AmbientFeed`])
-/// is always built from a frame the production path was reading anyway,
-/// never from a second, independent open of the device.
+/// daemon ever reads passes through, so the captured-brightness pyramid
+/// ([`AmbientFeed`]) is always built from a frame the production path was
+/// reading anyway, never from a second, independent open of the device.
 pub fn sample_luma(stream: &mut MmapStream, feed: &AmbientFeed) -> Result<f64> {
     let (buf, _meta) = stream.next().context("reading webcam frame")?;
     feed.publish(buf);
@@ -138,15 +138,15 @@ pub fn sample_luma_fresh(feed: &AmbientFeed) -> Result<f64> {
     sample_luma(&mut stream, feed)
 }
 
-const DEBUG_THUMB_MAX_DIM: u32 = 160;
+const CAPTURED_BRIGHTNESS_THUMB_MAX_DIM: u32 = 160;
 
 /// Builds a software box-filter averaging pyramid from one YUYV frame's luma
 /// plane, down to 1x1, and returns ~5 evenly-spaced stages of it as
 /// grayscale thumbnails (each downscaled to fit within
-/// `DEBUG_THUMB_MAX_DIM`, matching the screen's GPU-side debug thumbnails so
-/// every tile displays at the same size) — the same box-filter-averaging
-/// idea as the screen's GPU mip chain, just done on the CPU since this
-/// buffer never touches the GPU.
+/// `CAPTURED_BRIGHTNESS_THUMB_MAX_DIM`, matching the screen's GPU-side
+/// captured-brightness thumbnails so every tile displays at the same size) —
+/// the same box-filter-averaging idea as the screen's GPU mip chain, just
+/// done on the CPU since this buffer never touches the GPU.
 fn luma_pyramid(buf: &[u8], width: u32, height: u32) -> Vec<GrayThumb> {
     let mut level: Vec<u8> = buf.chunks_exact(2).map(|pair| pair[0]).collect();
     let (mut w, mut h) = (width, height);
@@ -172,15 +172,15 @@ fn luma_pyramid(buf: &[u8], width: u32, height: u32) -> Vec<GrayThumb> {
         chain.push((w, h, level.clone()));
     }
 
-    nitwit_common::pick_debug_levels(chain.len() as u32)
+    nitwit_common::pick_captured_brightness_levels(chain.len() as u32)
         .into_iter()
         .map(|idx| chain[idx as usize].clone())
-        .map(|(w, h, pixels)| downscale(&pixels, w, h, DEBUG_THUMB_MAX_DIM))
+        .map(|(w, h, pixels)| downscale(&pixels, w, h, CAPTURED_BRIGHTNESS_THUMB_MAX_DIM))
         .collect()
 }
 
 /// Nearest-neighbor downscale to fit within `max_dim x max_dim`, preserving
-/// aspect ratio — good enough for a small debug thumbnail.
+/// aspect ratio — good enough for a small captured-brightness thumbnail.
 fn downscale(pixels: &[u8], width: u32, height: u32, max_dim: u32) -> GrayThumb {
     let scale = (max_dim as f64 / width.max(height) as f64).min(1.0);
     let (nw, nh) = (
@@ -207,18 +207,19 @@ fn downscale(pixels: &[u8], width: u32, height: u32, max_dim: u32) -> GrayThumb 
 /// [`sample_luma`] or [`sample_luma_fresh`] the main loop is using for the
 /// current power state), and every frame it reads gets published here.
 ///
-/// This exists so the debug pyramid can be shown live without a second,
-/// independent open of the device: V4L2 only allows one capture session on
-/// a webcam at a time, so a separate "debug capture" thread opening the same
+/// This exists so the captured-brightness pyramid can be shown live without
+/// a second, independent open of the device: V4L2 only allows one capture
+/// session on a webcam at a time, so a separate thread opening the same
 /// device the production loop already holds open would just fail with
-/// `EBUSY`. Instead, [`debug_publish`](crate::debug_publish) only flips
-/// `debug_enabled` here based on whether a debug UI has asked for data — the
-/// expensive pyramid build then happens inline, on whatever cadence the main
-/// loop already samples the webcam at, with zero extra device access.
+/// `EBUSY`. Instead, [`captured_brightness_publish`](crate::captured_brightness_publish)
+/// only flips `captured_brightness_enabled` here based on whether the app
+/// window has asked for data — the expensive pyramid build then happens
+/// inline, on whatever cadence the main loop already samples the webcam at,
+/// with zero extra device access.
 pub struct AmbientFeed {
     luma: AtomicU64,
     thumbs: Mutex<Vec<GrayThumb>>,
-    debug_enabled: AtomicBool,
+    captured_brightness_enabled: AtomicBool,
 }
 
 impl AmbientFeed {
@@ -226,12 +227,13 @@ impl AmbientFeed {
         Self {
             luma: AtomicU64::new(f64::to_bits(128.0)),
             thumbs: Mutex::new(Vec::new()),
-            debug_enabled: AtomicBool::new(false),
+            captured_brightness_enabled: AtomicBool::new(false),
         }
     }
 
-    pub fn set_debug_enabled(&self, enabled: bool) {
-        self.debug_enabled.store(enabled, Ordering::Relaxed);
+    pub fn set_captured_brightness_enabled(&self, enabled: bool) {
+        self.captured_brightness_enabled
+            .store(enabled, Ordering::Relaxed);
     }
 
     pub fn luma(&self) -> f64 {
@@ -245,7 +247,7 @@ impl AmbientFeed {
     fn publish(&self, buf: &[u8]) {
         self.luma
             .store(mean_luma_yuyv(buf).to_bits(), Ordering::Relaxed);
-        if self.debug_enabled.load(Ordering::Relaxed) {
+        if self.captured_brightness_enabled.load(Ordering::Relaxed) {
             *self.thumbs.lock().unwrap() = luma_pyramid(buf, WIDTH, HEIGHT);
         }
     }

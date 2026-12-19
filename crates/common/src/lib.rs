@@ -1,8 +1,8 @@
-//! Shared config/paths used by the daemon, tray icon, and debug UI.
+//! Shared config/paths used by the daemon, tray icon, and app window.
 //!
 //! Settings live in a plain KDE-style ini file, same format and location KDE
 //! apps normally use (`~/.config/nitwitrc`), so the daemon can watch it and
-//! react live when the tray or debug UI changes a value — no IPC needed, the
+//! react live when the tray or app window changes a value — no IPC needed, the
 //! file *is* the shared state.
 
 use std::path::PathBuf;
@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use ini::Ini;
 
-pub mod debug_shm;
+pub mod captured_brightness_shm;
 
 /// All the user-tunable knobs, plus the fixed timing constants that aren't
 /// meant to be user-facing (yet) but live here so every binary agrees on them.
@@ -110,7 +110,7 @@ impl Config {
         })
     }
 
-    /// Writes the config back out, e.g. after the tray or debug UI changes a
+    /// Writes the config back out, e.g. after the tray or app window changes a
     /// slider. The daemon picks this up via `watch` rather than polling.
     pub fn save(&self) -> Result<()> {
         let path = Self::path()?;
@@ -143,7 +143,7 @@ impl Config {
             .with_context(|| format!("writing {}", path.display()))
     }
 
-    /// Watches the config file for changes (e.g. the tray or debug UI calling
+    /// Watches the config file for changes (e.g. the tray or app window calling
     /// `save`) and invokes `on_change` with the freshly reloaded config each
     /// time. Runs the watcher on its own thread; drop the returned guard to
     /// stop it.
@@ -187,8 +187,8 @@ pub struct ConfigWatcher {
 }
 
 /// One stage of a brightness-averaging pyramid (webcam or screen), as a
-/// single-channel grayscale image — for the debug UI to display, not for any
-/// brightness computation itself.
+/// single-channel grayscale image — for the app window's captured-brightness
+/// display, not for any brightness computation itself.
 #[derive(Debug, Clone)]
 pub struct GrayThumb {
     pub width: u32,
@@ -197,9 +197,9 @@ pub struct GrayThumb {
     pub pixels: Vec<u8>,
 }
 
-/// Picks 5 level indices out of `0..levels` to show as debug thumbnails —
-/// used by both the screen's GPU mip chain and the webcam's CPU pyramid, so
-/// the two rows of thumbnails line up on comparable detail levels.
+/// Picks 5 level indices out of `0..levels` to show as captured-brightness
+/// thumbnails — used by both the screen's GPU mip chain and the webcam's CPU
+/// pyramid, so the two rows of thumbnails line up on comparable detail levels.
 ///
 /// Plain even spacing (`i * (levels - 1) / 4`) puts the 2nd thumbnail too
 /// close in resolution to the 1st to look meaningfully different. Instead:
@@ -208,7 +208,7 @@ pub struct GrayThumb {
 /// unhelpfully-similar one); the 4th stays at plain even spacing's 4th; and
 /// the 3rd fills the resulting gap, at the midpoint between the (new) 2nd
 /// and 4th.
-pub fn pick_debug_levels(levels: u32) -> Vec<u32> {
+pub fn pick_captured_brightness_levels(levels: u32) -> Vec<u32> {
     const COUNT: u32 = 5;
     if levels <= COUNT {
         return (0..levels).collect();

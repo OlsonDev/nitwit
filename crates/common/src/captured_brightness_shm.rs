@@ -1,14 +1,15 @@
-//! Shared-memory region for the debug UI, instead of a socket: a daemon
-//! writes a snapshot (both brightness sources' current value + mip-chain
-//! thumbnails) into it, a debug UI reads it, and the debug UI sets a flag in
-//! the *same* region asking the daemon to actually bother computing the
-//! extra data — no connection/accept-loop machinery needed on either side,
-//! just two processes looking at the same bytes.
+//! Shared-memory region for the app window's captured-brightness view,
+//! instead of a socket: a daemon writes a snapshot (both brightness sources'
+//! current value + mip-chain thumbnails) into it, the app window reads it,
+//! and the app window sets a flag in the *same* region asking the daemon to
+//! actually bother computing the extra data — no connection/accept-loop
+//! machinery needed on either side, just two processes looking at the same
+//! bytes.
 //!
 //! Synchronized with a seqlock (a `seq` counter, even when stable, odd mid-
 //! write) rather than a real mutex — a torn read just means one cosmetic
-//! glitched debug frame, never a correctness problem, since nothing here
-//! drives the actual brightness decision.
+//! glitched frame, never a correctness problem, since nothing here drives
+//! the actual brightness decision.
 
 use std::fs::OpenOptions;
 use std::path::PathBuf;
@@ -34,7 +35,7 @@ struct ThumbSlot {
 #[repr(C)]
 struct Shared {
     seq: AtomicU64,
-    debug_requested: AtomicU32,
+    captured_brightness_requested: AtomicU32,
     _pad: u32,
     webcam_luma_bits: u64,
     screen_luma_bits: u64,
@@ -44,22 +45,23 @@ struct Shared {
     screen_slots: [ThumbSlot; MAX_THUMBS],
 }
 
-/// One user session's debug region (`$XDG_RUNTIME_DIR`, falling back to
-/// `/tmp`). Either the daemon or a debug UI may be the one that first
-/// creates the backing file — a fresh file is zero-filled, which is exactly
-/// this type's all-stable, all-empty, not-yet-requested starting state.
+/// One user session's captured-brightness region (`$XDG_RUNTIME_DIR`,
+/// falling back to `/tmp`). Either the daemon or the app window may be the
+/// one that first creates the backing file — a fresh file is zero-filled,
+/// which is exactly this type's all-stable, all-empty, not-yet-requested
+/// starting state.
 pub fn shm_path() -> PathBuf {
     let dir = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"));
-    dir.join("nitwit-debug.shm")
+    dir.join("nitwit-captured-brightness.shm")
 }
 
-pub struct DebugShm {
+pub struct CapturedBrightnessShm {
     mmap: MmapMut,
 }
 
-impl DebugShm {
+impl CapturedBrightnessShm {
     pub fn open() -> Result<Self> {
         let path = shm_path();
         let file = OpenOptions::new()
@@ -69,8 +71,9 @@ impl DebugShm {
             .open(&path)
             .with_context(|| format!("opening {}", path.display()))?;
         file.set_len(std::mem::size_of::<Shared>() as u64)
-            .context("sizing debug shared-memory file")?;
-        let mmap = unsafe { MmapMut::map_mut(&file) }.context("mmap'ing debug shared memory")?;
+            .context("sizing captured-brightness shared-memory file")?;
+        let mmap = unsafe { MmapMut::map_mut(&file) }
+            .context("mmap'ing captured-brightness shared memory")?;
         Ok(Self { mmap })
     }
 
@@ -82,21 +85,23 @@ impl DebugShm {
         unsafe { &*addr_of!((*self.ptr()).seq) }
     }
 
-    fn debug_requested_atomic(&self) -> &AtomicU32 {
-        unsafe { &*addr_of!((*self.ptr()).debug_requested) }
+    fn captured_brightness_requested_atomic(&self) -> &AtomicU32 {
+        unsafe { &*addr_of!((*self.ptr()).captured_brightness_requested) }
     }
 
-    /// Read by the daemon: is a debug UI asking for data right now?
-    pub fn debug_requested(&self) -> bool {
-        self.debug_requested_atomic().load(Ordering::Relaxed) != 0
+    /// Read by the daemon: is the app window asking for data right now?
+    pub fn captured_brightness_requested(&self) -> bool {
+        self.captured_brightness_requested_atomic()
+            .load(Ordering::Relaxed)
+            != 0
     }
 
-    /// Set by a debug UI: tells the daemon whether to bother computing the
-    /// extra webcam/GPU debug data. Clear this when the debug UI closes (or
-    /// no longer wants to show it) so the daemon goes back to its cheap
-    /// production-only path.
-    pub fn set_debug_requested(&self, requested: bool) {
-        self.debug_requested_atomic()
+    /// Set by the app window: tells the daemon whether to bother computing
+    /// the extra webcam/GPU captured-brightness data. Clear this when the
+    /// app window closes (or no longer wants to show it) so the daemon goes
+    /// back to its cheap production-only path.
+    pub fn set_captured_brightness_requested(&self, requested: bool) {
+        self.captured_brightness_requested_atomic()
             .store(requested as u32, Ordering::Relaxed);
     }
 
@@ -128,7 +133,7 @@ impl DebugShm {
         seq.fetch_add(1, Ordering::AcqRel); // back to even: stable again
     }
 
-    /// Reader side (the debug UI): the latest `(webcam_luma, webcam_thumbs,
+    /// Reader side (the app window): the latest `(webcam_luma, webcam_thumbs,
     /// screen_luma, screen_thumbs)`, retrying if a write landed mid-read.
     pub fn read_snapshot(&self) -> (f64, Vec<GrayThumb>, f64, Vec<GrayThumb>) {
         loop {

@@ -13,7 +13,7 @@ fn main() -> Result<()> {
     eprintln!("nitwit: starting live screen capture — pick a screen and confirm if prompted");
     let capture = Arc::new(LiveScreenCapture::start()?);
     let ambient = Arc::new(webcam::AmbientFeed::new());
-    nitwit_daemon::debug_publish::spawn(Arc::clone(&capture), Arc::clone(&ambient));
+    nitwit_daemon::captured_brightness_publish::spawn(Arc::clone(&capture), Arc::clone(&ambient));
     let max_brightness = power_devil.max_brightness()?;
 
     let config = Arc::new(Mutex::new(Config::load()?));

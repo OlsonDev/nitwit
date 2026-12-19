@@ -1,4 +1,4 @@
-//! Settings + debug window, via `egui`/`eframe`.
+//! Settings + captured-brightness window, via `egui`/`eframe`.
 //!
 //! Top row: "Brightness" and its sliders anchored top-left, Enabled anchored
 //! top-right. The rest of the sliders follow below, full width, sections
@@ -12,8 +12,8 @@
 //! space at the bottom or between them.
 //!
 //! The thumbnail data comes from the real daemon's own capture pipeline
-//! over a shared-memory region (`nitwit_common::debug_shm`), not from a
-//! separate capture session here — the Connect button just sets a flag in
+//! over a shared-memory region (`nitwit_common::captured_brightness_shm`),
+//! not from a separate capture session here — the Connect button just sets a flag in
 //! that same region asking the daemon to bother computing the extra data;
 //! Disconnect (or closing this window) clears it, and the daemon goes back
 //! to its cheap production-only path. Whether it was connected is
@@ -28,17 +28,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use nitwit_common::debug_shm::DebugShm;
+use nitwit_common::captured_brightness_shm::CapturedBrightnessShm;
 use nitwit_common::{Config, ConfigWatcher, GrayThumb};
 
 /// Single-instance mechanism: the first instance binds this socket and
 /// listens on it; any later instance that finds it already bound (e.g. a
-/// second "Open debug UI" click from the tray while this window is still up)
+/// second "Open Nitwit" click from the tray while this window is still up)
 /// just writes a byte to it, asking the running instance to focus itself,
 /// and exits immediately without opening a second window.
 fn show_socket_path() -> PathBuf {
     let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
-    dir.join("nitwit-debug-ui.sock")
+    dir.join("nitwit-app-window.sock")
 }
 
 /// `Some(listener)` if this process should become the running instance (and
@@ -71,7 +71,7 @@ fn claim_single_instance() -> Option<UnixListener> {
 /// decide whether to reconnect automatically.
 fn connected_state_path() -> PathBuf {
     let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
-    dir.join("nitwit-debug-ui.connected")
+    dir.join("nitwit-app-window.connected")
 }
 
 fn load_connected_state() -> bool {
@@ -90,7 +90,7 @@ fn save_connected_state(connected: bool) {
 /// setting `show_requested` and waking `ctx` so next frame notices it.
 fn spawn_show_listener(listener: UnixListener, show_requested: Arc<AtomicBool>, ctx: egui::Context) {
     std::thread::Builder::new()
-        .name("nitwit-debug-ui-show-listener".into())
+        .name("nitwit-app-window-show-listener".into())
         .spawn(move || {
             for stream in listener.incoming().flatten() {
                 let mut stream = stream;
@@ -147,7 +147,7 @@ fn heading(ui: &mut egui::Ui, text: &str) {
 struct App {
     config: Config,
 
-    shm: Option<DebugShm>,
+    shm: Option<CapturedBrightnessShm>,
     connected: bool,
     last_poll: Instant,
 
@@ -176,10 +176,12 @@ struct App {
 
 impl App {
     fn new() -> anyhow::Result<Self> {
-        let shm = match DebugShm::open() {
+        let shm = match CapturedBrightnessShm::open() {
             Ok(shm) => Some(shm),
             Err(e) => {
-                eprintln!("nitwit-debug-ui: debug shared memory unavailable (is the daemon running?): {e:#}");
+                eprintln!(
+                    "nitwit-app-window: captured-brightness shared memory unavailable (is the daemon running?): {e:#}"
+                );
                 None
             }
         };
@@ -206,7 +208,7 @@ impl App {
 
     fn save_config(&self) {
         if let Err(e) = self.config.save() {
-            eprintln!("nitwit-debug-ui: failed to save config: {e:#}");
+            eprintln!("nitwit-app-window: failed to save config: {e:#}");
         }
     }
 
@@ -214,7 +216,7 @@ impl App {
         self.connected = connected;
         save_connected_state(connected);
         if let Some(shm) = &self.shm {
-            shm.set_debug_requested(connected);
+            shm.set_captured_brightness_requested(connected);
         }
         if !connected {
             // Otherwise the grid would keep showing the last frame seen
@@ -228,7 +230,7 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         if let Some(shm) = &self.shm {
-            shm.set_debug_requested(false);
+            shm.set_captured_brightness_requested(false);
         }
         // Closing the window only hides it (see `update`), so this only
         // runs on an actual process exit — clean up the single-instance
@@ -473,7 +475,7 @@ impl eframe::App for App {
                 }
             });
 
-        let debug = egui::TopBottomPanel::bottom("debug_panel")
+        let captured_brightness_panel = egui::TopBottomPanel::bottom("captured_brightness_panel")
             .frame(panel_frame)
             .show_separator_line(false)
             .show(ctx, |ui| {
@@ -516,7 +518,8 @@ impl eframe::App for App {
         // compositors silently ignore InnerSize requests on a
         // non-resizable window; locking min == max == the current target
         // size every frame keeps the user from dragging it anyway.
-        let needed_height = settings.response.rect.height() + debug.response.rect.height();
+        let needed_height =
+            settings.response.rect.height() + captured_brightness_panel.response.rect.height();
         if (needed_height - self.window_height).abs() > 0.5 {
             self.window_height = needed_height;
         }
@@ -541,7 +544,7 @@ impl eframe::App for App {
 
 fn main() -> eframe::Result<()> {
     let Some(listener) = claim_single_instance() else {
-        eprintln!("nitwit-debug-ui: already running — asked it to show itself");
+        eprintln!("nitwit-app-window: already running — asked it to show itself");
         return Ok(());
     };
 
@@ -587,7 +590,7 @@ fn main() -> eframe::Result<()> {
                 ctx.request_repaint();
             }) {
                 Ok(watcher) => app._config_watcher = Some(watcher),
-                Err(e) => eprintln!("nitwit-debug-ui: couldn't watch config file: {e:#}"),
+                Err(e) => eprintln!("nitwit-app-window: couldn't watch config file: {e:#}"),
             }
             Ok(Box::new(app))
         }),

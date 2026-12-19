@@ -2467,6 +2467,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nitwit-app-window"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "eframe",
+ "egui",
+ "nitwit-common",
+]
+
+[[package]]
 name = "nitwit-common"
 version = "0.1.0"
 dependencies = [
@@ -2490,16 +2500,6 @@ dependencies = [
  "serde",
  "v4l",
  "zbus 4.4.0",
-]
-
-[[package]]
-name = "nitwit-debug-ui"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "eframe",
- "egui",
- "nitwit-common",
 ]
 
 [[package]]
