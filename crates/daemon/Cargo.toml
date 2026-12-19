@@ -21,3 +21,4 @@ pipewire = { version = "0.10.1", features = ["v0_3_77"] }
 serde = "1.0.230"
 ash = "0.38.0"
 libc = "0.2.191"
+dirs = "5"

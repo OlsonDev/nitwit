@@ -32,6 +32,7 @@ use spa::pod::{object, property, Object, Pod, Property, PropertyFlags};
 use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Rectangle};
 
 use crate::portal;
+use crate::suspend;
 
 const DRM_FORMAT_MOD_INVALID: i64 = 0x00ff_ffff_ffff_ffffu64 as i64;
 
@@ -922,9 +923,13 @@ impl MipPipeline {
     }
 }
 
-struct UserData {
+/// Borrows `gpu` rather than owning it: the GPU context is created once in
+/// `run` and reused across every reconnect in the retry loop below, since
+/// it's tied to the machine's physical device, not to any one portal/stream
+/// session.
+struct UserData<'g> {
     format: VideoInfoRaw,
-    gpu: GpuContext,
+    gpu: &'g GpuContext,
     pipeline: Option<MipPipeline>,
     luma: Arc<AtomicU64>,
     debug_thumbs: Arc<Mutex<Vec<GrayThumb>>>,
@@ -932,33 +937,122 @@ struct UserData {
     ready_tx: Option<mpsc::Sender<Result<()>>>,
 }
 
+/// Runs the capture pipeline for the process's lifetime, reconnecting (fresh
+/// portal session, fresh PipeWire stream) whenever the current one dies —
+/// either because the system just resumed from suspend (which the portal's
+/// `ScreenCast` session and its PipeWire stream are known not to survive) or
+/// because the stream itself reports an error/disconnect after having been
+/// live. The very first connection attempt still has to succeed before this
+/// returns, same as before — only `ready_tx`'s *first* send matters, so later
+/// reconnects don't block anything.
 fn run(
     luma: Arc<AtomicU64>,
     debug_thumbs: Arc<Mutex<Vec<GrayThumb>>>,
     debug_enabled: Arc<AtomicBool>,
     ready_tx: mpsc::Sender<Result<()>>,
 ) -> Result<()> {
-    let session = portal::start_session()?;
+    let gpu = GpuContext::new()?;
+    pw::init();
+
+    let (resume_tx, mut resume_rx) = pw::channel::channel::<()>();
+    suspend::watch_resume(move || {
+        let _ = resume_tx.send(());
+    })?;
+
+    let mut ready_tx = Some(ready_tx);
+    loop {
+        let (result, rx) = run_session(
+            &gpu,
+            &luma,
+            &debug_thumbs,
+            &debug_enabled,
+            &mut ready_tx,
+            resume_rx,
+        );
+        resume_rx = rx;
+        match result {
+            Ok(()) => {
+                eprintln!(
+                    "nitwit: screen-capture session ended (resume or stream error) — reconnecting"
+                );
+            }
+            Err(e) => {
+                eprintln!("nitwit: screen-capture session failed: {e:#} — retrying in 2s");
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        }
+    }
+}
+
+/// One attempt: negotiate a portal session, run its PipeWire stream until it
+/// dies (quit requested via `resume_rx`, or the stream's own state turns
+/// Error/unexpectedly-Unconnected), then hand `resume_rx` back so the caller
+/// can feed it to the next attempt — always, even on failure, so a session
+/// that never got far enough to see a resume doesn't silently cost the
+/// *next* attempt its ability to react to one too. That's why this returns a
+/// plain tuple rather than `Result<Receiver<()>>`: the latter would drop
+/// `resume_rx` on every `?` between here and the first point it's attached.
+fn run_session(
+    gpu: &GpuContext,
+    luma: &Arc<AtomicU64>,
+    debug_thumbs: &Arc<Mutex<Vec<GrayThumb>>>,
+    debug_enabled: &Arc<AtomicBool>,
+    ready_tx: &mut Option<mpsc::Sender<Result<()>>>,
+    resume_rx: pw::channel::Receiver<()>,
+) -> (Result<()>, pw::channel::Receiver<()>) {
+    let session = match portal::start_session() {
+        Ok(s) => s,
+        Err(e) => return (Err(e), resume_rx),
+    };
     eprintln!(
         "nitwit: live screen capture session ready: node_id={}",
         session.node_id
     );
 
-    let gpu = GpuContext::new()?;
+    let mainloop = match pw::main_loop::MainLoopRc::new(None) {
+        Ok(m) => m,
+        Err(e) => return (Err(e.into()), resume_rx),
+    };
 
-    pw::init();
-    let mainloop = pw::main_loop::MainLoopRc::new(None)?;
-    let context = pw::context::ContextRc::new(&mainloop, None)?;
+    // Attached as early as possible: everything from here on can fail
+    // through plain `?` inside the closure below without ever risking
+    // `resume_rx` itself — ownership already moved into `attached_resume`,
+    // which gets `.deattach()`-ed back out unconditionally at the bottom.
+    let attached_resume = {
+        let mainloop_for_quit = mainloop.clone();
+        resume_rx.attach(mainloop.loop_(), move |()| {
+            eprintln!("nitwit: system resumed from suspend — reconnecting screen capture");
+            mainloop_for_quit.quit();
+        })
+    };
+
+    let result = run_stream(gpu, luma, debug_thumbs, debug_enabled, ready_tx, &mainloop, session);
+    (result, attached_resume.deattach())
+}
+
+/// The fallible middle section of [`run_session`] — building the PipeWire
+/// stream and listener and running the mainloop — split out so `?` can be
+/// used freely without endangering `resume_rx` (see `run_session`'s docs).
+fn run_stream(
+    gpu: &GpuContext,
+    luma: &Arc<AtomicU64>,
+    debug_thumbs: &Arc<Mutex<Vec<GrayThumb>>>,
+    debug_enabled: &Arc<AtomicBool>,
+    ready_tx: &mut Option<mpsc::Sender<Result<()>>>,
+    mainloop: &pw::main_loop::MainLoopRc,
+    session: portal::ScreenCastSession,
+) -> Result<()> {
+    let context = pw::context::ContextRc::new(mainloop, None)?;
     let core = context.connect_fd_rc(session.pipewire_fd, None)?;
 
     let user_data = UserData {
         format: Default::default(),
         gpu,
         pipeline: None,
-        luma,
-        debug_thumbs,
-        debug_enabled,
-        ready_tx: Some(ready_tx),
+        luma: Arc::clone(luma),
+        debug_thumbs: Arc::clone(debug_thumbs),
+        debug_enabled: Arc::clone(debug_enabled),
+        ready_tx: ready_tx.take(),
     };
 
     let props = pw::properties::properties! {
@@ -970,6 +1064,20 @@ fn run(
 
     let _listener = stream
         .add_local_listener_with_user_data(user_data)
+        .state_changed({
+            let mainloop = mainloop.clone();
+            move |_stream, _user_data, old, new| {
+                let broke = matches!(new, pw::stream::StreamState::Error(_))
+                    || (matches!(old, pw::stream::StreamState::Streaming | pw::stream::StreamState::Paused)
+                        && matches!(new, pw::stream::StreamState::Unconnected));
+                if broke {
+                    eprintln!(
+                        "nitwit: screen-capture stream went from {old:?} to {new:?} — reconnecting"
+                    );
+                    mainloop.quit();
+                }
+            }
+        })
         .param_changed(|_stream, user_data, id, param| {
             let Some(param) = param else { return };
             if id != spa::param::ParamType::Format.as_raw() {
@@ -993,7 +1101,7 @@ fn run(
             };
             let size = user_data.format.size();
             match MipPipeline::new(
-                &user_data.gpu,
+                user_data.gpu,
                 vk_format,
                 size.width,
                 size.height,
@@ -1034,7 +1142,7 @@ fn run(
             let modifier = user_data.format.modifier();
 
             match import_dmabuf(
-                &user_data.gpu,
+                user_data.gpu,
                 pipeline,
                 fd.as_raw_fd(),
                 chunk.offset(),
@@ -1046,7 +1154,7 @@ fn run(
                     // Vulkan took ownership of the fd on a successful import.
                     std::mem::forget(fd);
                     if let Err(e) =
-                        pipeline.submit(&user_data.gpu, src_image, src_memory, &user_data.luma)
+                        pipeline.submit(user_data.gpu, src_image, src_memory, &user_data.luma)
                     {
                         eprintln!("nitwit: submitting the GPU mip chain failed: {e:#}");
                     }
@@ -1082,7 +1190,9 @@ fn run(
         &mut params,
     )?;
 
-    // Runs forever — this is the background thread's entire job from here on.
+    // Blocks until `mainloop.quit()` is called — by the resume listener in
+    // `run_session`, or by the state_changed listener above noticing the
+    // stream broke.
     mainloop.run();
     Ok(())
 }

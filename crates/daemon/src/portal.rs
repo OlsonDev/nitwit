@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
+use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use zbus::blocking::{Connection, Proxy};
@@ -19,6 +20,31 @@ use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
 const BUS_NAME: &str = "org.freedesktop.portal.Desktop";
 const OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
+
+/// `~/.config/nitwit-restore-token` — deliberately its own small plain file
+/// rather than a key in `nitwit_common::Config`: it's an opaque portal
+/// credential, not a user-facing setting (nothing should show or let anyone
+/// edit it), and unlike that config it must *not* round-trip through the
+/// shared ini file the tray/debug UI watch for live changes.
+fn restore_token_path() -> Result<PathBuf> {
+    let dir = dirs::config_dir().context("no config dir (HOME/XDG_CONFIG_HOME unset)")?;
+    Ok(dir.join("nitwit-restore-token"))
+}
+
+fn load_restore_token() -> Option<String> {
+    let token = std::fs::read_to_string(restore_token_path().ok()?).ok()?;
+    let token = token.trim();
+    (!token.is_empty()).then(|| token.to_string())
+}
+
+fn save_restore_token(token: &str) -> Result<()> {
+    let path = restore_token_path()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, token)?;
+    Ok(())
+}
 
 /// A negotiated screen-capture session: a PipeWire node to stream from, and
 /// the file descriptor identifying *which* PipeWire instance that node id is
@@ -112,11 +138,15 @@ fn call_and_wait(
 /// Runs the full negotiation: create a session, pick a monitor source, start
 /// capturing, and get a PipeWire node id + fd for it.
 ///
-/// **This will show the user a real, interactive screen-picker dialog** the
-/// first time it runs (from `Start`) — there is no way to script past it;
-/// that's the portal's entire point. The portal supports a `persist_mode` so
-/// a later run can skip the dialog by reusing a saved token, which is a
-/// follow-up, not implemented here yet.
+/// **May show the user a real, interactive screen-picker dialog** — there is
+/// no way to script past it, that's the portal's entire point. But this asks
+/// for `persist_mode: 2` (persist until explicitly revoked) and passes back
+/// whatever `restore_token` a previous call saved, so in practice the portal
+/// only actually shows the dialog once, ever, on a given machine — every
+/// later call, including every reconnect in `capture.rs`'s retry loop, skips
+/// straight to a result. That distinction matters a lot here specifically:
+/// without it, the reconnect-on-resume logic in `capture.rs` would pop the
+/// picker dialog on every single suspend/resume cycle.
 pub fn start_session() -> Result<ScreenCastSession> {
     let conn = Connection::session().context("connecting to session bus")?;
     let desktop = Proxy::new(
@@ -148,19 +178,30 @@ pub fn start_session() -> Result<ScreenCastSession> {
         .context("session_handle wasn't a valid object path")?
         .into();
 
-    // --- SelectSources (1 = MONITOR; 1 = hide cursor) ---
+    // --- SelectSources (1 = MONITOR; 1 = hide cursor; persist until
+    // explicitly revoked, reusing a saved restore_token if we have one) ---
     let select_token = unique_token("nitwit_select");
     let mut opts: HashMap<&str, Value> = HashMap::new();
     opts.insert("handle_token", Value::new(select_token.clone()));
     opts.insert("types", Value::new(1u32));
     opts.insert("multiple", Value::new(false));
     opts.insert("cursor_mode", Value::new(1u32));
+    opts.insert("persist_mode", Value::new(2u32));
+    let restore_token = load_restore_token();
+    if let Some(token) = &restore_token {
+        opts.insert("restore_token", Value::new(token.clone()));
+    }
     let session_path = ObjectPath::try_from(session_handle.as_str())?;
     let body = (&session_path, opts);
     call_and_wait(&conn, &desktop, "SelectSources", &select_token, &body)?;
 
-    // --- Start: shows the picker dialog, waits for the user ---
-    eprintln!("nitwit: waiting on the screen-share picker dialog — pick a screen and confirm");
+    // --- Start: shows the picker dialog only if the restore_token above was
+    // missing, stale, or revoked ---
+    if restore_token.is_none() {
+        eprintln!(
+            "nitwit: waiting on the screen-share picker dialog — pick a screen and confirm"
+        );
+    }
     let start_token = unique_token("nitwit_start");
     let mut opts: HashMap<&str, Value> = HashMap::new();
     opts.insert("handle_token", Value::new(start_token.clone()));
@@ -176,6 +217,16 @@ pub fn start_session() -> Result<ScreenCastSession> {
         .next()
         .context("Start returned zero streams")?;
     eprintln!("nitwit: got PipeWire node id {node_id}");
+
+    // The portal may hand back a new/rotated token even when one was
+    // already supplied — always persist whatever it gives us.
+    if let Some(new_token) = results.remove("restore_token") {
+        if let Ok(new_token) = String::try_from(new_token) {
+            if let Err(e) = save_restore_token(&new_token) {
+                eprintln!("nitwit: failed to save screen-share restore token: {e:#}");
+            }
+        }
+    }
 
     // --- OpenPipeWireRemote: a plain synchronous call, not a Request ---
     let opts: HashMap<&str, Value> = HashMap::new();
