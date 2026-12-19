@@ -16,13 +16,92 @@
 //! separate capture session here — the Connect button just sets a flag in
 //! that same region asking the daemon to bother computing the extra data;
 //! Disconnect (or closing this window) clears it, and the daemon goes back
-//! to its cheap production-only path.
+//! to its cheap production-only path. Whether it was connected is
+//! separately persisted to disk and restored on the next launch, so
+//! reopening the window from the tray resumes rather than starts cold.
 
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use nitwit_common::debug_shm::DebugShm;
-use nitwit_common::{Config, GrayThumb};
+use nitwit_common::{Config, ConfigWatcher, GrayThumb};
+
+/// Single-instance mechanism: the first instance binds this socket and
+/// listens on it; any later instance that finds it already bound (e.g. a
+/// second "Open debug UI" click from the tray while this window is still up)
+/// just writes a byte to it, asking the running instance to focus itself,
+/// and exits immediately without opening a second window.
+fn show_socket_path() -> PathBuf {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
+    dir.join("nitwit-debug-ui.sock")
+}
+
+/// `Some(listener)` if this process should become the running instance (and
+/// show its window); `None` if another instance is already running and has
+/// been asked to show itself instead.
+fn claim_single_instance() -> Option<UnixListener> {
+    let path = show_socket_path();
+    match UnixListener::bind(&path) {
+        Ok(listener) => Some(listener),
+        Err(_) => match UnixStream::connect(&path) {
+            Ok(mut stream) => {
+                let _ = stream.write_all(b"show");
+                None
+            }
+            // The socket file is stale (left over from a process that
+            // didn't exit cleanly) — nothing is actually listening, so
+            // claim it ourselves.
+            Err(_) => {
+                let _ = std::fs::remove_file(&path);
+                UnixListener::bind(&path).ok()
+            }
+        },
+    }
+}
+
+/// The window now actually closes the process (rather than just hiding it),
+/// so whether it was Connected has to be remembered across that exit — this
+/// tiny file (not the main config, so it never triggers the daemon's config
+/// reload) just holds "1" or is absent, and is re-read at the next launch to
+/// decide whether to reconnect automatically.
+fn connected_state_path() -> PathBuf {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
+    dir.join("nitwit-debug-ui.connected")
+}
+
+fn load_connected_state() -> bool {
+    std::fs::read_to_string(connected_state_path()).is_ok_and(|s| s.trim() == "1")
+}
+
+fn save_connected_state(connected: bool) {
+    if connected {
+        let _ = std::fs::write(connected_state_path(), "1");
+    } else {
+        let _ = std::fs::remove_file(connected_state_path());
+    }
+}
+
+/// Accepts "show" requests on `listener` for as long as the process lives,
+/// setting `show_requested` and waking `ctx` so next frame notices it.
+fn spawn_show_listener(listener: UnixListener, show_requested: Arc<AtomicBool>, ctx: egui::Context) {
+    std::thread::Builder::new()
+        .name("nitwit-debug-ui-show-listener".into())
+        .spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = [0u8; 4];
+                let _ = stream.read(&mut buf);
+                show_requested.store(true, Ordering::Relaxed);
+                ctx.request_repaint();
+            }
+        })
+        .expect("spawning show-request listener thread");
+}
 
 // 5 columns, 4 gaps of GRID_SPACING, PANEL_MARGIN on each side: chosen so
 // the tiles exactly fill WINDOW_SIZE.x's width with no leftover gap.
@@ -79,6 +158,20 @@ struct App {
     /// the panels' combined natural height so the window can be resized to
     /// match exactly (see [`eframe::App::update`]).
     window_height: f32,
+
+    /// Set by the show-request listener thread when another launch (e.g.
+    /// from the tray) asks this hidden instance to show itself again.
+    show_requested: Arc<AtomicBool>,
+
+    /// Set by the config-file watcher when something else (the tray, or a
+    /// second instance briefly claiming the socket) changes the config —
+    /// so an open window reflects an edit made from the tray, not just the
+    /// other way around. Replaced wholesale (not merged field-by-field) on
+    /// each external change; applied, then cleared, once per frame.
+    external_config: Arc<Mutex<Option<Config>>>,
+
+    /// Keeps the config-file watcher thread alive; dropping it stops it.
+    _config_watcher: Option<ConfigWatcher>,
 }
 
 impl App {
@@ -90,7 +183,7 @@ impl App {
                 None
             }
         };
-        Ok(Self {
+        let mut app = Self {
             config: Config::load()?,
             shm,
             connected: false,
@@ -98,7 +191,17 @@ impl App {
             webcam_textures: Vec::new(),
             screen_textures: Vec::new(),
             window_height: WINDOW_SIZE.y,
-        })
+            show_requested: Arc::new(AtomicBool::new(false)),
+            external_config: Arc::new(Mutex::new(None)),
+            _config_watcher: None,
+        };
+        // Closing the window now actually exits the process (see `update`),
+        // so a reconnect on the next launch needs this to pick back up
+        // where the last one left off, rather than always starting cold.
+        if load_connected_state() {
+            app.set_connected(true);
+        }
+        Ok(app)
     }
 
     fn save_config(&self) {
@@ -109,6 +212,7 @@ impl App {
 
     fn set_connected(&mut self, connected: bool) {
         self.connected = connected;
+        save_connected_state(connected);
         if let Some(shm) = &self.shm {
             shm.set_debug_requested(connected);
         }
@@ -126,6 +230,10 @@ impl Drop for App {
         if let Some(shm) = &self.shm {
             shm.set_debug_requested(false);
         }
+        // Closing the window only hides it (see `update`), so this only
+        // runs on an actual process exit — clean up the single-instance
+        // socket so the next launch can bind it fresh.
+        let _ = std::fs::remove_file(show_socket_path());
     }
 }
 
@@ -269,6 +377,35 @@ fn decimal_slider(
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Closing the window actually closes it (and exits the process —
+        // `Drop` cleans up the shared-memory flag and the single-instance
+        // socket); whether it was Connected is separately persisted to
+        // disk (see `set_connected`/`load_connected_state`) and restored on
+        // the next launch, so reopening from the tray picks up where this
+        // left off rather than always starting cold.
+        //
+        // This also covers a left-click/"Open Nitwit" while the window is
+        // already open but unfocused — it asks this instance to focus
+        // itself instead of opening a duplicate window. `Focus` is
+        // documented to have no effect on Wayland (compositors deliberately
+        // block apps from stealing focus); `RequestUserAttention` is sent
+        // too, as the best available fallback there — it flashes/highlights
+        // the window in the taskbar instead of silently doing nothing.
+        if self.show_requested.swap(false, Ordering::Relaxed) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+        }
+
+        // Pick up edits made elsewhere (e.g. the tray's bias submenu) while
+        // this window is open — otherwise its sliders only ever reflect
+        // whatever was loaded at startup.
+        if let Some(cfg) = self.external_config.lock().unwrap().take() {
+            self.config = cfg;
+        }
+
         if self.connected && self.last_poll.elapsed() >= POLL_INTERVAL {
             self.last_poll = Instant::now();
             if let Some(shm) = &self.shm {
@@ -403,20 +540,55 @@ impl eframe::App for App {
 }
 
 fn main() -> eframe::Result<()> {
-    let app = App::new().expect("loading config");
+    let Some(listener) = claim_single_instance() else {
+        eprintln!("nitwit-debug-ui: already running — asked it to show itself");
+        return Ok(());
+    };
+
+    let mut app = App::new().expect("loading config");
+    let show_requested = Arc::clone(&app.show_requested);
+    let external_config = Arc::clone(&app.external_config);
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-512.png"))
+        .expect("bundled icon-512.png should decode");
     let options = eframe::NativeOptions {
-        // Left resizable at the OS level: some compositors ignore runtime
-        // InnerSize requests on a non-resizable window. `update` pins
-        // min == max inner size every frame instead, which still stops the
-        // user from dragging it.
-        viewport: egui::ViewportBuilder::default().with_inner_size(WINDOW_SIZE),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size(WINDOW_SIZE)
+            .with_icon(icon)
+            // On Wayland there's no protocol for an app to push window-icon
+            // bitmaps at runtime (unlike X11's _NET_WM_ICON, which `with_icon`
+            // above covers) — the compositor instead matches this `app_id`
+            // against an installed .desktop file's `Icon=` entry to decide
+            // what the titlebar/taskbar shows. `with_icon` still matters for
+            // X11 sessions and as the source `eframe` uses to derive this
+            // one icon on platforms that do support runtime icons.
+            .with_app_id("nitwit")
+            // Disabling just the maximize button (while leaving the window
+            // resizable) didn't remove the gap it left in the title bar —
+            // this window manager apparently still reserves/grays out the
+            // button's slot rather than omitting it. Back to non-resizable
+            // at the OS level, matching how this looked before the tray
+            // work; `update` still pins min == max inner size every frame
+            // to auto-fit the content, which — on this WM, going by how it
+            // behaved before this round of changes — doesn't need the
+            // window to be nominally resizable to take effect.
+            .with_resizable(false)
+            .with_maximize_button(false),
         ..Default::default()
     };
     eframe::run_native(
         "Nitwit",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             configure_style(&cc.egui_ctx);
+            spawn_show_listener(listener, show_requested, cc.egui_ctx.clone());
+            let ctx = cc.egui_ctx.clone();
+            match Config::watch(move |cfg| {
+                *external_config.lock().unwrap() = Some(cfg);
+                ctx.request_repaint();
+            }) {
+                Ok(watcher) => app._config_watcher = Some(watcher),
+                Err(e) => eprintln!("nitwit-debug-ui: couldn't watch config file: {e:#}"),
+            }
             Ok(Box::new(app))
         }),
     )
