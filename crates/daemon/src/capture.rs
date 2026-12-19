@@ -939,12 +939,15 @@ struct UserData<'g> {
 
 /// Runs the capture pipeline for the process's lifetime, reconnecting (fresh
 /// portal session, fresh PipeWire stream) whenever the current one dies —
-/// either because the system just resumed from suspend (which the portal's
-/// `ScreenCast` session and its PipeWire stream are known not to survive) or
-/// because the stream itself reports an error/disconnect after having been
-/// live. The very first connection attempt still has to succeed before this
-/// returns, same as before — only `ready_tx`'s *first* send matters, so later
-/// reconnects don't block anything.
+/// because the system just resumed from suspend (which the portal's
+/// `ScreenCast` session and its PipeWire stream are known not to survive),
+/// because the stream or core connection itself reports an error/disconnect
+/// after having been live, or because the compositor that granted the
+/// session restarted (e.g. a logout/login) and so destroyed its node out
+/// from under us — see `run_stream`'s registry listener. The very first
+/// connection attempt still has to succeed before this returns, same as
+/// before — only `ready_tx`'s *first* send matters, so later reconnects
+/// don't block anything.
 fn run(
     luma: Arc<AtomicU64>,
     debug_thumbs: Arc<Mutex<Vec<GrayThumb>>>,
@@ -1044,6 +1047,54 @@ fn run_stream(
 ) -> Result<()> {
     let context = pw::context::ContextRc::new(mainloop, None)?;
     let core = context.connect_fd_rc(session.pipewire_fd, None)?;
+
+    // Catches a fatal error on the connection itself (e.g. the central
+    // PipeWire server going away) — distinct from the registry listener
+    // below, which catches the narrower, and so far the only observed in
+    // practice, case of just our one node dying under us.
+    let _core_listener = core
+        .add_listener_local()
+        .error({
+            let mainloop = mainloop.clone();
+            move |id, _seq, res, message| {
+                eprintln!(
+                    "nitwit: screen-capture PipeWire core error (object {id}, {res}): {message} — reconnecting"
+                );
+                mainloop.quit();
+            }
+        })
+        .register();
+
+    // The portal's negotiated node is owned by the compositor instance that
+    // granted it, not by the PipeWire server itself (which, being a
+    // separate, longer-lived service, keeps running across a logout) — so
+    // logging out and back in, which restarts the compositor, silently
+    // destroys this node without the stream itself necessarily reporting an
+    // error or a state change: `process` just stops being called forever,
+    // leaving `luma` frozen on whatever it last saw (confirmed live: the
+    // webcam's independent `ambient` reading kept moving while `content`
+    // sat on one exact value for minutes after a logout/login). Watching
+    // the registry for this specific node's removal is how PipeWire clients
+    // are meant to notice that, and — unlike a "no frames in N seconds"
+    // timeout — doesn't risk a spurious reconnect when the screen is simply
+    // static for a while, which KWin's damage-gated screencast does on
+    // purpose (see `MipPipeline::submit`'s doc comment).
+    let registry = core.get_registry()?;
+    let _registry_listener = registry
+        .add_listener_local()
+        .global_remove({
+            let mainloop = mainloop.clone();
+            let node_id = session.node_id;
+            move |id| {
+                if id == node_id {
+                    eprintln!(
+                        "nitwit: screen-capture node {node_id} disappeared (compositor restarted?) — reconnecting"
+                    );
+                    mainloop.quit();
+                }
+            }
+        })
+        .register();
 
     let user_data = UserData {
         format: Default::default(),
