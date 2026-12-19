@@ -289,6 +289,13 @@ fn thumbnail_cell(ui: &mut egui::Ui, tex: Option<&egui::TextureHandle>) {
 /// with a fixed-width, independently editable value display — a plain
 /// `Slider` sizes its own value text to its content, so rows with different
 /// digit counts ("50%" vs "100%") don't line up otherwise.
+///
+/// Returns whether the change is "committed" (drag released, or the typed
+/// value box defocused) rather than whether the value merely changed this
+/// frame — `*value` itself is still updated live on every frame for
+/// responsive dragging, but callers should only write the config file to
+/// disk on a committed change. Otherwise a single drag gesture writes the
+/// file (and triggers the daemon's file-watch reload) dozens of times.
 fn percent_fraction_slider(
     ui: &mut egui::Ui,
     value: &mut f64,
@@ -296,83 +303,76 @@ fn percent_fraction_slider(
     range: std::ops::RangeInclusive<i32>,
 ) -> bool {
     let mut pct = (*value * 100.0).round() as i32;
-    let mut changed = false;
+    let mut commit = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().interact_size.y = ROW_HEIGHT;
-        changed |= ui
-            .add(
-                egui::Slider::new(&mut pct, range.clone())
-                    .integer()
-                    .show_value(false),
-            )
-            .changed();
-        changed |= ui
-            .add_sized(
-                [VALUE_WIDTH, ROW_HEIGHT],
-                egui::DragValue::new(&mut pct).range(range).suffix("%"),
-            )
-            .changed();
+        let slider = ui.add(
+            egui::Slider::new(&mut pct, range.clone())
+                .integer()
+                .show_value(false),
+        );
+        let drag = ui.add_sized(
+            [VALUE_WIDTH, ROW_HEIGHT],
+            egui::DragValue::new(&mut pct).range(range).suffix("%"),
+        );
+        if slider.changed() || drag.changed() {
+            *value = pct as f64 / 100.0;
+        }
+        commit = slider.drag_stopped() || drag.drag_stopped() || drag.lost_focus();
         ui.label(label);
     });
-    if changed {
-        *value = pct as f64 / 100.0;
-    }
-    changed
+    commit
 }
 
-/// An integer-percent slider over an underlying `0.0..=100.0` field.
+/// An integer-percent slider over an underlying `0.0..=100.0` field. See
+/// [`percent_fraction_slider`] for what the returned bool means.
 fn percent_slider(ui: &mut egui::Ui, value: &mut f64, label: &str) -> bool {
     let mut pct = value.round() as i32;
-    let mut changed = false;
+    let mut commit = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().interact_size.y = ROW_HEIGHT;
-        changed |= ui
-            .add(
-                egui::Slider::new(&mut pct, 0..=100)
-                    .integer()
-                    .show_value(false),
-            )
-            .changed();
-        changed |= ui
-            .add_sized(
-                [VALUE_WIDTH, ROW_HEIGHT],
-                egui::DragValue::new(&mut pct).range(0..=100).suffix("%"),
-            )
-            .changed();
+        let slider = ui.add(
+            egui::Slider::new(&mut pct, 0..=100)
+                .integer()
+                .show_value(false),
+        );
+        let drag = ui.add_sized(
+            [VALUE_WIDTH, ROW_HEIGHT],
+            egui::DragValue::new(&mut pct).range(0..=100).suffix("%"),
+        );
+        if slider.changed() || drag.changed() {
+            *value = pct as f64;
+        }
+        commit = slider.drag_stopped() || drag.drag_stopped() || drag.lost_focus();
         ui.label(label);
     });
-    if changed {
-        *value = pct as f64;
-    }
-    changed
+    commit
 }
 
 /// A plain decimal slider (bias, smoothing), with the same fixed-width value
-/// display as the percent sliders.
+/// display as the percent sliders. See [`percent_fraction_slider`] for what
+/// the returned bool means.
 fn decimal_slider(
     ui: &mut egui::Ui,
     value: &mut f64,
     range: std::ops::RangeInclusive<f64>,
     label: &str,
 ) -> bool {
-    let mut changed = false;
+    let mut commit = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().interact_size.y = ROW_HEIGHT;
-        changed |= ui
-            .add(egui::Slider::new(value, range.clone()).show_value(false))
-            .changed();
-        changed |= ui
-            .add_sized(
-                [VALUE_WIDTH, ROW_HEIGHT],
-                egui::DragValue::new(value)
-                    .range(range)
-                    .speed(0.01)
-                    .fixed_decimals(2),
-            )
-            .changed();
+        let slider = ui.add(egui::Slider::new(value, range.clone()).show_value(false));
+        let drag = ui.add_sized(
+            [VALUE_WIDTH, ROW_HEIGHT],
+            egui::DragValue::new(value)
+                .range(range)
+                .speed(0.01)
+                .fixed_decimals(2),
+        );
+        commit = slider.drag_stopped() || drag.drag_stopped() || drag.lost_focus();
         ui.label(label);
     });
-    changed
+    commit
 }
 
 impl eframe::App for App {
