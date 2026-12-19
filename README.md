@@ -1,10 +1,26 @@
-# Nitwit
+# <img src="assets/icon.svg" height="32" alt="" /> Nitwit
 
 A background daemon that dims the laptop screen when the room is dark **and**
 the on-screen content is bright/white — the "a white webpage just blasted my
 eyes in a dark room" problem. It also handles the ordinary ambient-light-vs-
 screen-brightness balance a dedicated ambient light sensor would, since this
 laptop doesn't have one.
+
+<p align="center">
+  <img src="assets/screenshots/app-window.png" alt="The settings window, showing brightness and battery sliders alongside live webcam and screen-content averaging-pyramid thumbnails" width="600" />
+</p>
+
+A tray icon ([`nitwit-tray`](crates/tray)) sits alongside the usual system
+tray icons for quick access to Enabled and the brightness bias, without
+opening the full window — hover it for the current state, or right-click for
+quick brightness-bias jumps in either direction:
+
+<p align="center">
+  <img src="assets/screenshots/tray-tooltip.png" alt="Hovering the Nitwit tray icon, a gradient-filled lightbulb-with-a-brain, shows a tooltip: Nitwit, Enabled — Bias 0.90" height="120" />
+</p>
+<p align="center">
+  <img src="assets/screenshots/tray-menu.png" alt="Right-clicking the tray icon opens a menu with Open Nitwit, the current bias, Reset to default, and Brighter/Dimmer submenus of quick jump targets — Dimmer is expanded here" width="320" />
+</p>
 
 ## The problem
 
@@ -75,9 +91,9 @@ Everything is Rust. Pieces that talk to the system:
   `StatusNotifierItem` D-Bus protocol, i.e. a system tray icon, without any
   Qt/GTK dependency.
 - **[`egui`](https://www.egui.rs/)** *(via `eframe`)* — an immediate-mode GUI
-  used for a small settings/debug window: sensitivity and brightness-range
-  sliders, plus live visualizations (the webcam's luma reading as a grayscale
-  bitmap, the mipmap reduction in progress).
+  used for a small settings window: sensitivity and brightness-range
+  sliders, plus live captured-brightness visualizations (the webcam's luma
+  reading as a grayscale bitmap, the mipmap reduction in progress).
 
 Settings are stored as a plain KDE-style config file (`~/.config/nitwitrc`),
 the same format and location KDE apps normally use, so the daemon can watch
