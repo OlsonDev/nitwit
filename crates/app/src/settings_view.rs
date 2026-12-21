@@ -275,7 +275,9 @@ impl SettingsView {
             }
         }));
 
-        let match_switch_thumb_to_slider = Rc::new(Cell::new(false));
+        let saved_prefs = crate::theme_prefs::get(cx);
+        let match_switch_thumb_to_slider =
+            Rc::new(Cell::new(saved_prefs.match_switch_thumb_to_slider));
 
         // The window (and so this view) is rebuilt from scratch on every
         // open, not just the process's first one (see `main.rs`'s
@@ -357,7 +359,7 @@ impl SettingsView {
             theme_picker_focus: cx.focus_handle().tab_stop(true),
             theme_scroll: ScrollHandle::new(),
             theme_follows_system,
-            use_titlebar_bg: false,
+            use_titlebar_bg: saved_prefs.use_titlebar_bg,
             match_switch_thumb_to_slider,
             tab: Tab::Settings,
             daemon_running: daemon_is_running(),
@@ -1113,6 +1115,23 @@ fn apply_system_mode(mode: ThemeMode, match_switch_thumb_to_slider: bool, cx: &m
     }
 }
 
+/// Applies the saved theme choice at startup. Returns whether the picker
+/// should be following the system: true for a saved "System" choice, and
+/// also if the saved theme's name is no longer in the registry.
+pub fn apply_saved_theme(prefs: &crate::theme_prefs::ThemePrefs, cx: &mut App) -> bool {
+    let Some(name) = prefs.theme.as_deref() else {
+        return true;
+    };
+    let config = ThemeRegistry::global(cx).themes().get(name).cloned();
+    match config {
+        Some(config) => {
+            apply_theme_config(&config, prefs.match_switch_thumb_to_slider, cx);
+            false
+        }
+        None => true,
+    }
+}
+
 /// Whether `name` is one of the registry's own two bundled defaults — the
 /// picker's Light/Dark shortcuts already cover these, so its scrollable list
 /// of everything else leaves them out rather than listing them twice.
@@ -1342,6 +1361,13 @@ impl PickerEntry {
                 apply_theme_config(config, match_switch_thumb_to_slider, cx);
             }
         }
+        let saved_name = match self {
+            PickerEntry::System => None,
+            PickerEntry::Light => Some("Default Light".to_string()),
+            PickerEntry::Dark => Some("Default Dark".to_string()),
+            PickerEntry::Named(config) => Some(config.name.to_string()),
+        };
+        crate::theme_prefs::update(cx, |p| p.theme = saved_name);
     }
 }
 
@@ -1658,6 +1684,8 @@ fn theme_picker_panel(
             &p,
             cx.listener(|this, _, _, cx| {
                 this.use_titlebar_bg = !this.use_titlebar_bg;
+                let value = this.use_titlebar_bg;
+                crate::theme_prefs::update(cx, |p| p.use_titlebar_bg = value);
                 cx.notify();
             }),
         ))
@@ -1670,6 +1698,7 @@ fn theme_picker_panel(
             cx.listener(|this, _, _, cx| {
                 let checked = !this.match_switch_thumb_to_slider.get();
                 this.match_switch_thumb_to_slider.set(checked);
+                crate::theme_prefs::update(cx, |p| p.match_switch_thumb_to_slider = checked);
                 // Re-applies the theme already active, just with the
                 // override's new state — so flipping this switch takes
                 // effect immediately.

@@ -8,6 +8,7 @@
 //! `settings_view.rs`.
 
 mod settings_view;
+mod theme_prefs;
 mod tray;
 
 use std::cell::{Cell, RefCell};
@@ -218,7 +219,9 @@ fn main() {
             // pinging the single-instance socket, both via `show_rx`.
             // Starts following the desktop's own preference — see
             // `SettingsView::theme_follows_system`.
-            let theme_follows_system = Rc::new(Cell::new(true));
+            let prefs = theme_prefs::init(cx);
+            let theme_follows_system =
+                Rc::new(Cell::new(settings_view::apply_saved_theme(&prefs, cx)));
             spawn_show_channel_pump(cx, show_rx, handle_cell, theme_follows_system);
         });
 }

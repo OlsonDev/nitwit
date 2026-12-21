@@ -1,0 +1,98 @@
+//! Persisted theme choices: which theme is picked (System, or a named
+//! preset) and the picker's two override switches. Kept in its own small
+//! `key=value` file next to the main config rather than in `Config`, which
+//! belongs to the daemon.
+//!
+//! Writes are debounced: every change updates the in-memory copy at once,
+//! but the file is only written once changes have stopped for
+//! [`SAVE_DELAY`], so e.g. holding NumPad + to flick through themes costs
+//! one write, not one per theme. (A change made in the last
+//! [`SAVE_DELAY`] before the process exits is lost.)
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use gpui_kit::*;
+
+const SAVE_DELAY: Duration = Duration::from_millis(600);
+
+#[derive(Clone, Default)]
+pub struct ThemePrefs {
+    /// The picked theme's name, or `None` for "System" (follow the desktop).
+    pub theme: Option<String>,
+    pub use_titlebar_bg: bool,
+    pub match_switch_thumb_to_slider: bool,
+}
+
+impl ThemePrefs {
+    fn path() -> Option<PathBuf> {
+        let main = nitwit_common::Config::path().ok()?;
+        Some(main.parent()?.join("nitwit-app-window.conf"))
+    }
+
+    fn load() -> Self {
+        let mut prefs = Self::default();
+        let Some(text) = Self::path().and_then(|p| std::fs::read_to_string(p).ok()) else {
+            return prefs;
+        };
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let (key, value) = (key.trim(), value.trim());
+            match key {
+                "theme" => prefs.theme = (!value.is_empty()).then(|| value.to_string()),
+                "app_bg_titlebar" => prefs.use_titlebar_bg = value == "true",
+                "switch_thumb_matches_slider" => {
+                    prefs.match_switch_thumb_to_slider = value == "true"
+                }
+                _ => {}
+            }
+        }
+        prefs
+    }
+
+    fn save(&self) {
+        let Some(path) = Self::path() else {
+            return;
+        };
+        let text = format!(
+            "theme={}\napp_bg_titlebar={}\nswitch_thumb_matches_slider={}\n",
+            self.theme.as_deref().unwrap_or(""),
+            self.use_titlebar_bg,
+            self.match_switch_thumb_to_slider,
+        );
+        if let Err(e) = std::fs::write(&path, text) {
+            eprintln!("nitwit-app: failed to save {}: {e}", path.display());
+        }
+    }
+}
+
+struct Store {
+    prefs: ThemePrefs,
+    /// The pending debounced write; replacing it drops (cancels) the last.
+    pending: Option<Task<()>>,
+}
+
+impl Global for Store {}
+
+/// Loads the saved prefs into a global store and returns a copy.
+pub fn init(cx: &mut App) -> ThemePrefs {
+    let prefs = ThemePrefs::load();
+    cx.set_global(Store { prefs: prefs.clone(), pending: None });
+    prefs
+}
+
+pub fn get(cx: &App) -> ThemePrefs {
+    cx.global::<Store>().prefs.clone()
+}
+
+/// Applies `edit` to the stored prefs and schedules the debounced write.
+pub fn update(cx: &mut App, edit: impl FnOnce(&mut ThemePrefs)) {
+    edit(&mut cx.global_mut::<Store>().prefs);
+    let task = cx.spawn(async move |cx| {
+        cx.background_executor().timer(SAVE_DELAY).await;
+        cx.update(|cx| cx.global::<Store>().prefs.save());
+    });
+    cx.global_mut::<Store>().pending = Some(task);
+}
