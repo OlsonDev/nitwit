@@ -7,10 +7,58 @@ screen-brightness balance a dedicated ambient light sensor would, since this
 laptop doesn't have one.
 
 <p align="center">
-  <img src="assets/screenshots/app-window.png" alt="The settings window, showing brightness and battery sliders alongside live webcam and screen-content averaging-pyramid thumbnails" width="600" />
+  <img src="assets/screenshots/app-window.png" alt="The settings window, with Settings and Logs tabs, an Enabled switch and theme-picker button, brightness-range, bias, smoothing and battery sliders, live webcam and screen-content averaging-pyramid thumbnails, and a status bar showing the daemon state, brightness ranges and current and target brightness" width="600" />
 </p>
 
-A tray icon ([`nitwit-tray`](crates/tray)) sits alongside the usual system
+### The status bar
+
+The bar along the bottom of the window shows whether the daemon is running
+(with a button to start or restart it), the brightness ranges currently in
+use, the webcam and screen readings, and the current and target screen
+brightness. Hover any part of it for a legend:
+
+<p align="center">
+  <img src="assets/screenshots/status-tooltip-daemon.png" alt="Hovering the daemon state shows Daemon running and a Restart the daemon action" width="560" />
+</p>
+<p align="center">
+  <img src="assets/screenshots/status-tooltip-ranges.png" alt="Hovering the brightness ranges shows the minimum brightness for all-black content and the maximum for all-white content, each before and after the bias is applied" width="560" />
+</p>
+<p align="center">
+  <img src="assets/screenshots/status-tooltip-legend.png" alt="Hovering the readings on the right explains each: ambient light from the webcam, screen content luma, current screen brightness and target screen brightness" width="560" />
+</p>
+
+### Themes
+
+The palette button next to Enabled opens a theme picker as a sheet on the
+right: System, Light and Dark shortcuts, then a scrolling list of bundled
+themes (NumPad `+`/`-` cycles through them). The choice is remembered between
+launches. Two switches adjust how a theme is applied: **Theme Switches like
+Sliders** draws switch thumbs the way slider thumbs are drawn, and **Use
+titlebar background color** matches the tab bar and status bar to your KDE
+titlebar.
+
+<p align="center">
+  <img src="assets/screenshots/theme-picker.png" alt="The theme picker sheet open beside the settings window, with Hybrid Dark selected" width="600" />
+</p>
+<p align="center">
+  <img src="assets/screenshots/app-hybrid-dark-default.png" alt="The settings window in Hybrid Dark with the picker closed and both switches off, so the Enabled switch has the theme's grey thumb" width="600" />
+</p>
+<p align="center">
+  <img src="assets/screenshots/theme-picker-switches-like-sliders.png" alt="The theme picker with Theme Switches like Sliders turned on" width="600" />
+</p>
+<p align="center">
+  <img src="assets/screenshots/app-hybrid-dark.png" alt="The settings window in Hybrid Dark with the picker closed" width="600" />
+</p>
+<p align="center">
+  <img src="assets/screenshots/theme-picker-titlebar-background.png" alt="The theme picker with Use titlebar background color also turned on" width="600" />
+</p>
+<p align="center">
+  <img src="assets/screenshots/app-hybrid-dark-titlebar-background.png" alt="The settings window in Hybrid Dark with the tab bar and status bar using the titlebar color" width="600" />
+</p>
+
+### The tray
+
+A tray icon (part of [`nitwit-app`](crates/app)) sits alongside the usual system
 tray icons for quick access to Enabled and the brightness bias, without
 opening the full window — hover it for the current state, or right-click for
 quick brightness-bias jumps in either direction:
@@ -90,10 +138,11 @@ Everything is Rust. Pieces that talk to the system:
 - **[`ksni`](https://docs.rs/ksni)** — implements the Linux
   `StatusNotifierItem` D-Bus protocol, i.e. a system tray icon, without any
   Qt/GTK dependency.
-- **[`egui`](https://www.egui.rs/)** *(via `eframe`)* — an immediate-mode GUI
-  used for a small settings window: sensitivity and brightness-range
-  sliders, plus live captured-brightness visualizations (the webcam's luma
-  reading as a grayscale bitmap, the mipmap reduction in progress).
+- **[`gpui-kit`](https://crates.io/crates/gpui-kit)** — the GPU-rendered GUI
+  toolkit (gpui and gpui-component) behind the small settings window:
+  sensitivity and brightness-range sliders, a theme picker, a status bar, plus
+  live captured-brightness visualizations (the webcam's luma reading as a
+  grayscale bitmap, the mipmap reduction in progress).
 
 Settings are stored as a plain KDE-style config file (`~/.config/nitwitrc`),
 the same format and location KDE apps normally use, so the daemon can watch
