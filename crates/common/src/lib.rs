@@ -186,6 +186,24 @@ pub struct ConfigWatcher {
     _handle: std::thread::JoinHandle<()>,
 }
 
+/// Dark room + bright/white content => dim, biased and clamped per config.
+/// Bright room, or dark content, stays near full brightness.
+pub fn target_fraction(ambient_luma: f64, content_luma: f64, cfg: &Config) -> f64 {
+    // `f64::clamp` panics if min > max — and the config's min/max sliders
+    // can be dragged independently, so a user can (and, while testing this,
+    // did) set min above max. Sort them here rather than trust the config.
+    let (min_frac, max_frac) = if cfg.min_brightness_frac <= cfg.max_brightness_frac {
+        (cfg.min_brightness_frac, cfg.max_brightness_frac)
+    } else {
+        (cfg.max_brightness_frac, cfg.min_brightness_frac)
+    };
+    let ambient_norm = (ambient_luma / 255.0).clamp(0.0, 1.0);
+    let content_norm = (content_luma / 255.0).clamp(0.0, 1.0);
+    let discomfort = content_norm * (1.0 - ambient_norm);
+    let base = max_frac - discomfort * (max_frac - min_frac);
+    (base * cfg.bias).clamp(min_frac, max_frac)
+}
+
 /// One stage of a brightness-averaging pyramid (webcam or screen), as a
 /// single-channel grayscale image — for the app window's captured-brightness
 /// display, not for any brightness computation itself.
