@@ -14,8 +14,8 @@ use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::prelude::FluentBuilder;
-use gpui_kit::base::Disableable;
 use gpui_kit::*;
+use gpui_kit::base::{Disableable, SliderIndicator, SliderThumb, SliderTrack};
 
 use nitwit_common::captured_brightness_shm::CapturedBrightnessShm;
 use nitwit_common::{Config, GrayThumb};
@@ -83,7 +83,10 @@ pub struct SettingsView {
     /// One focus handle per slider, owned by us — see `focusable_slider`
     /// for why: the component library's own `Slider` creates its own
     /// internal handle with no way to hand it one of ours.
+    /// `brightness_range` is the one range-valued slider, and gets a
+    /// second handle for its low-end thumb — see `range_slider`.
     brightness_range_focus: FocusHandle,
+    brightness_range_start_focus: FocusHandle,
     bias_focus: FocusHandle,
     smoothing_focus: FocusHandle,
     battery_throttle_focus: FocusHandle,
@@ -260,6 +263,7 @@ impl SettingsView {
             // keyboard input dispatches *somewhere* on it right away) and
             // still drives the same `SliderState`, just invisibly.
             brightness_range_focus: cx.focus_handle().tab_stop(true),
+            brightness_range_start_focus: cx.focus_handle().tab_stop(true),
             bias_focus: cx.focus_handle(),
             smoothing_focus: cx.focus_handle(),
             battery_throttle_focus: cx.focus_handle(),
@@ -557,7 +561,8 @@ fn slider_key_delta(key: &str, step: f32, min: f32, max: f32) -> Option<f32> {
 /// drag can retain keyboard focus on it and the arrow/Page/Home/End keys can
 /// then adjust it — without this, the mouse can change a slider's value but
 /// the keyboard keeps acting on whatever was focused before (or nothing),
-/// same bug the old egui window had.
+/// same bug the old egui window had. The one range-valued slider
+/// (`brightness_range`) doesn't use this — see `range_slider`.
 ///
 /// The component-level `Slider` (`gpui_kit::component::slider::Slider`,
 /// what `slider` is here) creates its *own* internal focus handle on first
@@ -598,8 +603,241 @@ fn focusable_slider(
         .child(slider)
 }
 
+/// Diameter of each thumb in [`range_slider`], and the ring that grows
+/// around a focused one — matching `gpui_component::slider::Slider`'s own
+/// thumb (`size_4`, a 1rem circle at the default 16px rem) and ring
+/// (`THUMB_RING_WIDTH`), so this slider doesn't look out of place next to
+/// the library-rendered ones above it.
+const RANGE_THUMB_SIZE: Pixels = px(16.0);
+const RANGE_TRACK_HEIGHT: Pixels = px(6.0);
+const RANGE_RING_WIDTH: Pixels = px(3.0);
+/// Height of the row the track and thumbs sit in — taller than the track
+/// itself so there's room for the thumbs and a comfortable click target,
+/// matching `Slider`'s own `h_6`.
+const RANGE_ROW_HEIGHT: Pixels = px(24.0);
+/// Opacity of [`range_thumb`]'s focus ring — matching
+/// `gpui_component::slider::Slider`'s own `THUMB_RING_OPACITY`: a fully
+/// opaque ring border reads as a hard, bright seam with the unstyled gap
+/// between it and the thumb showing the track's own color at full strength
+/// right next to it (confirmed live: looked like a stray white gap next to
+/// the thumb); theirs blends into a soft halo instead.
+const RANGE_RING_OPACITY: f32 = 0.5;
+
+/// The themed colors [`range_thumb`] and [`range_slider`] paint with.
+#[derive(Clone, Copy)]
+struct RangeColors {
+    bar: Hsla,
+    thumb: Hsla,
+    ring: Hsla,
+}
+
+/// One thumb of [`range_slider`] — a real `SliderThumb` (drag already
+/// wired up by `gpui_base`), given a focus handle of our own and our own
+/// keyboard handling, since `gpui_component::slider::Slider` (used for
+/// every single-value slider above) has only one shared, internally-owned
+/// focus handle for its *end* thumb alone — there is no way to get a
+/// second, independently focusable thumb out of it. Building this one
+/// directly from `gpui_base`'s lower-level pieces is what makes the low end
+/// a real tab stop and a real click target, rather than the Shift+Arrow
+/// modifier this replaced.
+fn range_thumb(
+    state: &Entity<SliderState>,
+    start: bool,
+    position: f32,
+    focus: &FocusHandle,
+    focused: bool,
+    colors: &RangeColors,
+) -> impl IntoElement {
+    let RangeColors {
+        bar: bar_color,
+        thumb: thumb_bg,
+        ring: ring_color,
+    } = *colors;
+    let click_focus = focus.clone();
+    let key_state = state.clone();
+    SliderThumb::new(state)
+        .start(start)
+        .track_focus(focus)
+        .absolute()
+        .top(px((f32::from(RANGE_ROW_HEIGHT) - f32::from(RANGE_THUMB_SIZE)) / 2.0))
+        .left(relative(position))
+        .ml(px(-f32::from(RANGE_THUMB_SIZE) / 2.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(bar_color.opacity(0.5))
+        .w(RANGE_THUMB_SIZE)
+        .h(RANGE_THUMB_SIZE)
+        .p(px(1.0))
+        .capture_any_mouse_down(move |_, window, cx| window.focus(&click_focus, cx))
+        .on_key_down(move |event, window, cx| {
+            if event.keystroke.modifiers.modified() {
+                return;
+            }
+            let (step, min, max) = {
+                let s = key_state.read(cx);
+                (s.step_value(), s.min_value(), s.max_value())
+            };
+            if let Some(delta) = slider_key_delta(&event.keystroke.key, step, min, max) {
+                key_state.update(cx, |s, cx| s.step_thumb(start, delta, window, cx));
+            }
+        })
+        .when(focused, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .top(-RANGE_RING_WIDTH)
+                    .left(-RANGE_RING_WIDTH)
+                    .right(-RANGE_RING_WIDTH)
+                    .bottom(-RANGE_RING_WIDTH)
+                    .rounded_full()
+                    .border(RANGE_RING_WIDTH)
+                    .border_color(ring_color.opacity(RANGE_RING_OPACITY)),
+            )
+        })
+        .child(div().flex_shrink_0().size_full().rounded_full().bg(thumb_bg))
+}
+
+/// A range slider with each thumb independently focusable (by Tab or by
+/// clicking it directly) and independently steppable with the keyboard —
+/// unlike `focusable_slider`, which (like the component library's own
+/// `Slider`) can only ever move one end with the keyboard. Built from
+/// `gpui_base`'s lower-level `SliderTrack`/`SliderThumb` rather than
+/// `gpui_component::slider::Slider`, since that only exposes one focus
+/// handle, shared, for the end thumb alone.
+/// Whether a click at `position` on [`range_slider`]'s track landed nearer
+/// its start thumb than its end one — the same test `SliderTrack`'s own
+/// (private) `is_nearer_start` makes, reimplemented here since it isn't
+/// public: unlike that one, this doesn't *move* a thumb, only decides which
+/// of our two external handles a click should focus (see `range_slider`'s
+/// own extra `on_mouse_down`), so the ring shows up for a drag started
+/// anywhere on the track, not just one started exactly on a thumb.
+fn range_track_nearer_start(
+    bounds: Bounds<Pixels>,
+    start_pct: f32,
+    end_pct: f32,
+    position: Point<Pixels>,
+) -> bool {
+    let total = bounds.size.width;
+    if total <= px(0.) {
+        return false;
+    }
+    let offset = position.x - bounds.left();
+    let frac = offset.clamp(px(0.), total) / total;
+    let center = (end_pct - start_pct) / 2.0 + start_pct;
+    frac < center
+}
+
+fn range_slider(
+    state: &Entity<SliderState>,
+    start_focus: &FocusHandle,
+    end_focus: &FocusHandle,
+    window: &Window,
+    cx: &mut Context<SettingsView>,
+) -> impl IntoElement {
+    let percentage = state.read(cx).percentage();
+    let colors = RangeColors {
+        bar: cx.theme().tokens.slider_bar.into(),
+        thumb: cx.theme().tokens.slider_thumb.into(),
+        ring: cx.theme().ring,
+    };
+    let start_focused = start_focus.is_focused(window);
+    let end_focused = end_focus.is_focused(window);
+
+    SliderTrack::new(state)
+        .axis(Axis::Horizontal)
+        .flex_1()
+        .relative()
+        .h(RANGE_ROW_HEIGHT)
+        // `gpui_component::slider::Slider` wires these same two itself —
+        // `SliderTrack`/`SliderThumb` don't on their own. Without them
+        // `SliderState::dragging` never clears and `SliderEvent::Release`
+        // never fires for a mouse drag, which is the *only* event
+        // `SettingsView`'s subscription saves on — so a mouse-dragged value
+        // visibly moved but silently never reached disk (a keyboard step
+        // always emits `Release` too, via a different path, and so was
+        // never affected).
+        .on_mouse_up(
+            MouseButton::Left,
+            window.listener_for(state, |state, _, _, cx| state.handle_release(cx)),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            window.listener_for(state, |state, _, _, cx| state.handle_release(cx)),
+        )
+        // In *addition* to `SliderTrack`'s own built-in mouse-down (which
+        // jumps the nearer thumb to the click) — multiple `on_mouse_down`
+        // handlers on one element all fire, they don't replace each other
+        // (confirmed in gpui's own source: it's a `Vec`, not a single
+        // slot) — so this doesn't disturb that; it only focuses whichever
+        // of our two external handles is nearer, so a drag started
+        // anywhere on the track (not just exactly on a thumb) shows that
+        // thumb's ring too.
+        .on_mouse_down(MouseButton::Left, {
+            let start_focus = start_focus.clone();
+            let end_focus = end_focus.clone();
+            let state = state.clone();
+            move |event, window, cx| {
+                let (bounds, percentage) = {
+                    let s = state.read(cx);
+                    (s.bounds(), s.percentage())
+                };
+                let nearer_start =
+                    range_track_nearer_start(bounds, percentage.start, percentage.end, event.position);
+                window.focus(if nearer_start { &start_focus } else { &end_focus }, cx);
+            }
+        })
+        .child(
+            // `SliderIndicator`, not a plain `div()`: its `on_prepaint` is
+            // the *only* thing that ever calls `SliderState::set_bounds` —
+            // without it `state.bounds` stays `Bounds::default()` (all
+            // zero) forever, and `update_value_by_position`'s percentage
+            // math divides by that zero width, producing NaN; `f32::min`/
+            // `max` both return the *other*, non-NaN argument, so every
+            // click or drag silently resolved to `max` — confirmed live:
+            // mousing down the start thumb snapped the whole range to
+            // 100%-100% and nothing could move it off that again. Giving it
+            // the same geometry and styling as the old plain `div()` fixes
+            // both the visual (unchanged) and the bug (bounds now track the
+            // real, laid-out track).
+            SliderIndicator::new(state)
+                .absolute()
+                .top(px((f32::from(RANGE_ROW_HEIGHT) - f32::from(RANGE_TRACK_HEIGHT)) / 2.0))
+                .w_full()
+                .h(RANGE_TRACK_HEIGHT)
+                .rounded_full()
+                .bg(colors.bar.opacity(0.2))
+                .child(
+                    div()
+                        .absolute()
+                        .h_full()
+                        .left(relative(percentage.start))
+                        .right(relative(1.0 - percentage.end))
+                        .rounded_full()
+                        .bg(colors.bar),
+                ),
+        )
+        .child(range_thumb(
+            state,
+            true,
+            percentage.start,
+            start_focus,
+            start_focused,
+            &colors,
+        ))
+        .child(range_thumb(
+            state,
+            false,
+            percentage.end,
+            end_focus,
+            end_focused,
+            &colors,
+        ))
+}
+
 impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let connect_label = if self.connected {
             "Disconnect"
         } else {
@@ -671,11 +909,13 @@ impl Render for SettingsView {
             )
             .child({
                 let v = self.brightness_range.read(cx).value();
-                let stacked = focusable_slider(
+                let stacked = div().flex_1().child(range_slider(
+                    &self.brightness_range,
+                    &self.brightness_range_start_focus,
                     &self.brightness_range_focus,
-                    self.brightness_range.clone(),
-                    Slider::new(&self.brightness_range),
-                );
+                    window,
+                    cx,
+                ));
                 labeled_row(
                     "Brightness range",
                     None,
