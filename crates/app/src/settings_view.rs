@@ -3,7 +3,11 @@
 //! A Settings/Logs tab bar (the Logs tab is a placeholder: it depends on
 //! structured daemon logging that doesn't exist yet and is deliberately
 //! deferred).
+//!
+//! The theme picker opens in a sheet from a button beside the Enabled switch.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,7 +16,10 @@ use image::Frame;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::ActiveTheme;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{
+    ActiveTheme, Theme, ThemeColor, ThemeConfig, ThemeMode, ThemeRegistry, WindowExt,
+};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use gpui_kit::base::{Disableable, SliderIndicator, SliderThumb, SliderTrack};
@@ -106,6 +113,33 @@ pub struct SettingsView {
     /// div in `render` owns focus and reimplements Enter/Space toggling.
     enabled_focus: FocusHandle,
 
+    /// Backs the theme picker sheet (see `open_theme_sheet`).
+    /// `theme_scroll` has to live here rather than inside `theme_picker_panel`
+    /// itself: a `ScrollHandle` tracks state (offset, child bounds) across
+    /// frames, so a fresh one each render would forget it immediately.
+    theme_picker_focus: FocusHandle,
+    theme_scroll: ScrollHandle,
+    /// Whether the picker's "System" entry is in effect: the active theme
+    /// tracks the desktop's own light/dark preference live (see `new`'s
+    /// `window.observe_window_appearance` subscription) rather than staying
+    /// on whatever was last picked by hand. Shared (not just a field) because
+    /// it has to survive the window itself closing and reopening — this
+    /// view is rebuilt from scratch each time (see `main.rs`'s
+    /// `show_or_open_window`), but the picker's System/Light/Dark/manual
+    /// choice should not reset to System on every reopen.
+    theme_follows_system: Rc<Cell<bool>>,
+    /// Whether the main content's background should come from KDE's own
+    /// titlebar color (see `detect_kde_titlebar_bg`) instead of the active
+    /// theme's background token.
+    use_titlebar_bg: bool,
+    /// Whether every theme applies with its Switch thumb forced to white —
+    /// see `apply_theme_config`. `Rc<Cell<...>>`, like
+    /// `theme_follows_system`, so `new`'s `observe_window_appearance`
+    /// subscription (which doesn't have `self`, only what it closed over)
+    /// can read the current value whenever it re-syncs to a system
+    /// appearance change, not just whatever it was at startup.
+    match_switch_thumb_to_slider: Rc<Cell<bool>>,
+
     tab: Tab,
 
     _subscriptions: Vec<Subscription>,
@@ -115,6 +149,7 @@ impl SettingsView {
     pub fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
+        theme_follows_system: Rc<Cell<bool>>,
     ) -> Self {
         let config = Config::load().unwrap_or_default();
 
@@ -222,6 +257,30 @@ impl SettingsView {
             }
         }));
 
+        let match_switch_thumb_to_slider = Rc::new(Cell::new(false));
+
+        // The window (and so this view) is rebuilt from scratch on every
+        // open, not just the process's first one (see `main.rs`'s
+        // `show_or_open_window`) — so re-sync to the desktop's current
+        // preference each time, in case it changed while the window was
+        // closed, rather than only once per process.
+        if theme_follows_system.get() {
+            apply_system_mode(ThemeMode::from(window.appearance()), match_switch_thumb_to_slider.get(), cx);
+        }
+        subscriptions.push(window.observe_window_appearance({
+            let theme_follows_system = theme_follows_system.clone();
+            let match_switch_thumb_to_slider = match_switch_thumb_to_slider.clone();
+            move |window, cx| {
+                if theme_follows_system.get() {
+                    apply_system_mode(
+                        ThemeMode::from(window.appearance()),
+                        match_switch_thumb_to_slider.get(),
+                        cx,
+                    );
+                }
+            }
+        }));
+
         let mut view = Self {
             config,
             shm,
@@ -276,6 +335,11 @@ impl SettingsView {
             battery_resume_focus: cx.focus_handle(),
             connect_focus: cx.focus_handle().tab_stop(true),
             enabled_focus: cx.focus_handle().tab_stop(true),
+            theme_picker_focus: cx.focus_handle().tab_stop(true),
+            theme_scroll: ScrollHandle::new(),
+            theme_follows_system,
+            use_titlebar_bg: false,
+            match_switch_thumb_to_slider,
             tab: Tab::Settings,
             _subscriptions: subscriptions,
         };
@@ -287,6 +351,16 @@ impl SettingsView {
         }
 
         let _ = window;
+        // A keystroke observer rather than an `on_key_down` on some element:
+        // it fires for every keystroke in the window no matter what has
+        // focus — including while the theme sheet (which lives outside this
+        // view's element tree) is open, or when nothing is focused at all.
+        let scroll = view.theme_scroll.clone();
+        let follows_system = view.theme_follows_system.clone();
+        let match_thumb = view.match_switch_thumb_to_slider.clone();
+        view._subscriptions.push(cx.observe_keystrokes(move |_, event, window, cx| {
+            cycle_theme_on_key(event, &scroll, &follows_system, &match_thumb, window, cx);
+        }));
         Self::spawn_poll(cx);
         view
     }
@@ -842,6 +916,720 @@ fn range_slider(
         ))
 }
 
+/// TEMPORARY — the preset theme JSON files gpui-kit's own demo site picks
+/// from (github.com/longbridge/gpui-kit, `themes/`), which the `gpui-kit`
+/// and `gpui-component` crates we depend on don't bundle — only their two
+/// defaults (`Default Light`/`Default Dark`) ship on crates.io. Loaded into
+/// the registry once at startup by `load_bundled_themes` (called from
+/// `main.rs`) so `theme_picker_panel` has more than two entries to list.
+/// Repo is Apache-2.0 (`LICENSE-APACHE`); these are redistributed under that
+/// license, credit: GPUI Kit (longbridge).
+///
+/// Remove this, `load_bundled_themes`, the `assets/themes/` directory,
+/// `theme_picker_panel`, the `theme_picker_focus` field, and the panel's one
+/// call site in `render`, all together, once a theme's settled on for good.
+const BUNDLED_THEME_JSON: &[&str] = &[
+    include_str!("../assets/themes/adventure.json"),
+    include_str!("../assets/themes/alduin.json"),
+    include_str!("../assets/themes/asciinema.json"),
+    include_str!("../assets/themes/aurora.json"),
+    include_str!("../assets/themes/ayu.json"),
+    include_str!("../assets/themes/catppuccin.json"),
+    include_str!("../assets/themes/everforest.json"),
+    include_str!("../assets/themes/fahrenheit.json"),
+    include_str!("../assets/themes/flexoki.json"),
+    include_str!("../assets/themes/gruvbox.json"),
+    include_str!("../assets/themes/harper.json"),
+    include_str!("../assets/themes/hybrid.json"),
+    include_str!("../assets/themes/jellybeans.json"),
+    include_str!("../assets/themes/kibble.json"),
+    include_str!("../assets/themes/macos-classic.json"),
+    include_str!("../assets/themes/mellifluous.json"),
+    include_str!("../assets/themes/molokai.json"),
+    include_str!("../assets/themes/solarized.json"),
+    include_str!("../assets/themes/spaceduck.json"),
+    include_str!("../assets/themes/tokyonight.json"),
+    include_str!("../assets/themes/twilight.json"),
+];
+
+/// Registers every preset in [`BUNDLED_THEME_JSON`] so the (temporary)
+/// theme picker has them to list, in addition to the two defaults
+/// `gpui_component::theme::init` (called by `gpui_kit::init`) already
+/// registered. Call once at startup, after that init.
+pub(crate) fn load_bundled_themes(cx: &mut App) {
+    for json in BUNDLED_THEME_JSON {
+        if let Err(e) = ThemeRegistry::global_mut(cx).load_themes_from_str(json) {
+            eprintln!("nitwit-app: failed to load a bundled theme preset: {e:#}");
+        }
+    }
+}
+
+/// Applies `config` as the active theme (its own mode's slot, light or
+/// dark) and switches to that mode, the way `Theme::change` switches mode
+/// alone — `Theme::apply_config` (the half of this `Theme` does expose
+/// publicly) only does the first part.
+fn apply_named_theme(config: &Rc<ThemeConfig>, cx: &mut App) {
+    let mode = config.mode;
+    Theme::update(cx, |theme| {
+        theme.apply_config(config);
+        theme.mode = mode;
+    });
+}
+
+/// Applies `config`, like [`apply_named_theme`], except when
+/// `match_switch_thumb_to_slider` is set: then, right after, the Switch
+/// thumb color is copied from whatever the Slider thumb actually resolved
+/// to for this theme.
+///
+/// A lot of the bundled presets set `slider.thumb.background` but never
+/// touch `switch.thumb.background` at all — Fahrenheit, for instance,
+/// gives its slider thumb a pale yellow but leaves the Switch's own
+/// circle at its (unrelated) default — so the two controls end up
+/// visibly inconsistent even though the preset clearly intended a
+/// colored thumb throughout. This reads the *resolved* `tokens.slider_thumb`
+/// rather than the raw, possibly-absent `colors.slider_thumb` config
+/// field, so it still works for a preset that only gets its slider-thumb
+/// color through `gpui_component`'s own fallback chain rather than an
+/// explicit override.
+///
+/// This mutates `Theme::tokens` directly, *after* a normal
+/// `apply_named_theme`, rather than cloning `config` and overriding its
+/// `colors` before applying it: `Theme::apply_config` stores the exact
+/// `Rc<ThemeConfig>` it's given as the new `dark_theme`/`light_theme`, so
+/// applying a mutated clone would permanently replace the real preset
+/// with the overridden one there — meaning turning this override back
+/// off would just re-apply that same baked-in override forever, with no
+/// way back short of picking a different theme and back again (this was
+/// a real, reported bug with the clone-and-override version of this
+/// function). Mutating `tokens` afterward never touches
+/// `dark_theme`/`light_theme`, so the pristine original config is always
+/// what a later re-application — including turning this override back
+/// off — starts from.
+fn apply_theme_config(config: &Rc<ThemeConfig>, match_switch_thumb_to_slider: bool, cx: &mut App) {
+    apply_named_theme(config, cx);
+    if match_switch_thumb_to_slider {
+        Theme::update(cx, |theme| {
+            theme.tokens.switch_thumb = theme.tokens.slider_thumb;
+        });
+    }
+}
+
+/// The registry's own neutral default for `mode` — "Default Light" or
+/// "Default Dark" by name. The picker's System/Light/Dark entries resolve to
+/// this rather than whatever named preset [`apply_named_theme`] last left
+/// sitting in `Theme`'s light/dark slot (`apply_config` overwrites that slot
+/// in place, named theme and all), so picking "Dark" always means the same
+/// thing regardless of what was picked before.
+fn default_theme_config(mode: ThemeMode, cx: &App) -> Option<Rc<ThemeConfig>> {
+    let name = if mode.is_dark() { "Default Dark" } else { "Default Light" };
+    ThemeRegistry::global(cx).themes().get(name).cloned()
+}
+
+/// Applies the registry's own neutral default for `mode` — see
+/// `default_theme_config` and `apply_theme_config`. Falls back to a plain
+/// mode flip (which is what `Theme::change` already does, and all it does)
+/// on the unlikely chance the registry's own bundled default is somehow
+/// missing.
+fn apply_system_mode(mode: ThemeMode, match_switch_thumb_to_slider: bool, cx: &mut App) {
+    match default_theme_config(mode, cx) {
+        Some(config) => apply_theme_config(&config, match_switch_thumb_to_slider, cx),
+        None => Theme::change(mode, None, cx),
+    }
+}
+
+/// Whether `name` is one of the registry's own two bundled defaults — the
+/// picker's Light/Dark shortcuts already cover these, so its scrollable list
+/// of everything else leaves them out rather than listing them twice.
+fn is_default_theme_name(name: &str) -> bool {
+    matches!(name, "Default Light" | "Default Dark")
+}
+
+/// Whether a theme's name is exactly `expected` — a plain `&str` parameter
+/// so a `&SharedString` argument deref-coerces at the call site, rather than
+/// requiring `SharedString: PartialEq<str>` directly at every comparison.
+fn theme_name_is(name: &str, expected: &str) -> bool {
+    name == expected
+}
+
+/// A theme's approximate background darkness, 0 (black) to 1 (white), from
+/// its own declared `background` color — read directly from the preset's
+/// raw hex rather than gpui-component's resolved token, since computing the
+/// latter without actually switching the live theme to it isn't exposed
+/// publicly. Themes that don't declare one (most presets only style one
+/// mode's half) fall back to a value typical of their `mode`, so they still
+/// land on the correct end of the list.
+fn theme_darkness(config: &ThemeConfig) -> f32 {
+    config
+        .colors
+        .background
+        .as_deref()
+        .and_then(parse_hex_luminance)
+        .unwrap_or(if config.mode.is_dark() { 0.1 } else { 0.9 })
+}
+
+/// Parses a `#rgb` or `#rrggbb` hex color into 0..1 relative luminance.
+fn parse_hex_luminance(hex: &str) -> Option<f32> {
+    let hex = hex.trim().strip_prefix('#')?;
+    let expand = |c: char| u8::from_str_radix(&c.to_string().repeat(2), 16).ok();
+    let (r, g, b) = match hex.len() {
+        6 => (
+            u8::from_str_radix(&hex[0..2], 16).ok()?,
+            u8::from_str_radix(&hex[2..4], 16).ok()?,
+            u8::from_str_radix(&hex[4..6], 16).ok()?,
+        ),
+        3 => {
+            let mut chars = hex.chars();
+            (
+                expand(chars.next()?)?,
+                expand(chars.next()?)?,
+                expand(chars.next()?)?,
+            )
+        }
+        _ => return None,
+    };
+    Some((0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32) / 255.0)
+}
+
+/// Every registered theme, darkest background first — the order the
+/// (temporary) theme picker lists and cycles through them in.
+fn themes_by_darkness(cx: &App) -> Vec<Rc<ThemeConfig>> {
+    let mut themes: Vec<Rc<ThemeConfig>> = ThemeRegistry::global(cx)
+        .sorted_themes()
+        .into_iter()
+        .cloned()
+        .collect();
+    themes.sort_by(|a, b| {
+        theme_darkness(a)
+            .partial_cmp(&theme_darkness(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    themes
+}
+
+/// Every registered theme *besides* the two bundled defaults (see
+/// `is_default_theme_name`), darkest background first and grouped by mode —
+/// every dark-mode theme, then every light-mode one — what the picker's
+/// scrollable list shows below its System/Light/Dark shortcuts, under a
+/// "Dark"/"Light" header apiece (see `theme_picker_panel`). Each bucket
+/// keeps `themes_by_darkness`'s own relative order (a `filter` is stable),
+/// so it's still darkest-first within the group.
+fn named_themes_grouped(cx: &App) -> (Vec<Rc<ThemeConfig>>, Vec<Rc<ThemeConfig>>) {
+    let mut dark = Vec::new();
+    let mut light = Vec::new();
+    for config in themes_by_darkness(cx) {
+        if is_default_theme_name(&config.name) {
+            continue;
+        }
+        if config.mode.is_dark() {
+            dark.push(config);
+        } else {
+            light.push(config);
+        }
+    }
+    (dark, light)
+}
+
+/// TEMPORARY — the background KWin (KDE's compositor) actually paints this
+/// window's titlebar with, read directly from the user's own color scheme
+/// rather than through any theme GPUI knows about: on Wayland the titlebar
+/// is server-side-decorated (KWin draws it, outside the app's own
+/// rendering — confirmed from `gpui_platform_linux`'s use of the standard
+/// `xdg_decoration` protocol), so there's no GPUI API that reports its
+/// color.
+///
+/// `[Colors:Window] BackgroundAlternate` in `kdeglobals`, not the
+/// legacy-looking `[WM] activeBackground` this used to read: the two
+/// usually look close but aren't the same value, confirmed by color-picking
+/// a real screenshot's titlebar pixels (41,44,48) against both —
+/// `BackgroundAlternate` matched exactly, `[WM] activeBackground` (39,44,49)
+/// didn't. Breeze's window decoration apparently takes its titlebar color
+/// from the general `Colors:Window` color set (the same one used for e.g. a
+/// list's alternating-row background) rather than the older `[WM]` group,
+/// which newer KDE versions appear to keep around mostly for apps that
+/// don't use the newer color-scheme system. KDE-specific either way (no
+/// equivalent generic freedesktop portal key exists for this, only for
+/// light/dark preference and accent color), and read fresh each call rather
+/// than cached, since it's a small file and this isn't a hot path.
+fn detect_kde_titlebar_bg() -> Option<Rgba> {
+    let path = std::env::var_os("HOME").map(std::path::PathBuf::from)?.join(".config/kdeglobals");
+    let content = std::fs::read_to_string(path).ok()?;
+    let mut in_section = false;
+    for line in content.lines() {
+        let line = line.trim();
+        if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            in_section = section == "Colors:Window";
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        let Some(value) = line.strip_prefix("BackgroundAlternate=") else {
+            continue;
+        };
+        let mut parts = value.split(',').map(|p| p.trim().parse::<u32>());
+        let (Some(Ok(r)), Some(Ok(g)), Some(Ok(b))) = (parts.next(), parts.next(), parts.next())
+        else {
+            return None;
+        };
+        return Some(rgb((r << 16) | (g << 8) | b));
+    }
+    None
+}
+
+/// One entry of the (temporary) theme picker: the three fixed shortcuts
+/// above its divider, or a named preset below it. "Anything besides System
+/// is a manual override" — only `System` turns live tracking back on; even
+/// `Light`/`Dark`, despite each naming a mode the desktop might currently
+/// prefer anyway, pin to that mode by hand (see `PickerEntry::apply`).
+enum PickerEntry {
+    /// Follows the desktop's own light/dark preference live — see
+    /// `SettingsView::theme_follows_system`.
+    System,
+    /// The registry's bundled "Default Light", regardless of the desktop's
+    /// current preference.
+    Light,
+    /// The registry's bundled "Default Dark", regardless of the desktop's
+    /// current preference.
+    Dark,
+    /// A named preset from the registry (anything but the two defaults —
+    /// see `is_default_theme_name`).
+    Named(Rc<ThemeConfig>),
+}
+
+impl PickerEntry {
+    /// The fixed shortcut at `index` (0, 1 or 2) — see `picker_entries`.
+    fn shortcut(index: usize) -> Self {
+        match index {
+            0 => PickerEntry::System,
+            1 => PickerEntry::Light,
+            2 => PickerEntry::Dark,
+            _ => unreachable!("only 3 fixed shortcuts"),
+        }
+    }
+
+    fn label(&self) -> SharedString {
+        match self {
+            PickerEntry::System => "System".into(),
+            PickerEntry::Light => "Light".into(),
+            PickerEntry::Dark => "Dark".into(),
+            PickerEntry::Named(config) => config.name.clone(),
+        }
+    }
+
+    /// Whether this entry is the one currently in effect, given whether the
+    /// picker currently follows the system and the active theme's own mode
+    /// and name.
+    fn is_active(&self, follows_system: bool, mode: ThemeMode, name: &SharedString) -> bool {
+        match self {
+            PickerEntry::System => follows_system,
+            // Not just "the active mode is Light/Dark": that was also true
+            // for e.g. Everforest Light, lighting up this shortcut instead
+            // of its own row below — these match only the registry's own
+            // neutral default for that mode, the specific theme this
+            // shortcut itself applies (see `PickerEntry::apply`).
+            PickerEntry::Light => {
+                !follows_system && !mode.is_dark() && theme_name_is(name, "Default Light")
+            }
+            PickerEntry::Dark => {
+                !follows_system && mode.is_dark() && theme_name_is(name, "Default Dark")
+            }
+            PickerEntry::Named(config) => {
+                !follows_system && config.mode == mode && &config.name == name
+            }
+        }
+    }
+
+    /// Applies this entry as the active theme, and sets `follows_system`
+    /// accordingly.
+    fn apply(
+        &self,
+        follows_system: &Rc<Cell<bool>>,
+        match_switch_thumb_to_slider: bool,
+        window: &Window,
+        cx: &mut App,
+    ) {
+        match self {
+            PickerEntry::System => {
+                follows_system.set(true);
+                apply_system_mode(ThemeMode::from(window.appearance()), match_switch_thumb_to_slider, cx);
+            }
+            PickerEntry::Light => {
+                follows_system.set(false);
+                apply_system_mode(ThemeMode::Light, match_switch_thumb_to_slider, cx);
+            }
+            PickerEntry::Dark => {
+                follows_system.set(false);
+                apply_system_mode(ThemeMode::Dark, match_switch_thumb_to_slider, cx);
+            }
+            PickerEntry::Named(config) => {
+                follows_system.set(false);
+                apply_theme_config(config, match_switch_thumb_to_slider, cx);
+            }
+        }
+    }
+}
+
+/// Every entry the (temporary) theme picker lists and cycles through, in
+/// order: the three fixed shortcuts, then every other registered theme,
+/// darkest background first.
+fn picker_entries(cx: &App) -> Vec<PickerEntry> {
+    let mut entries: Vec<PickerEntry> = (0..3).map(PickerEntry::shortcut).collect();
+    let (dark, light) = named_themes_grouped(cx);
+    entries.extend(dark.into_iter().map(PickerEntry::Named));
+    entries.extend(light.into_iter().map(PickerEntry::Named));
+    entries
+}
+
+/// A "Dark"/"Light" label above its group of named presets in the picker's
+/// scrollable list. `extra_margin` (only on "Light") adds visible breathing
+/// room above it — without it the Dark/Light divide was hard to spot while
+/// scrolling past, just one more faint row among many.
+fn theme_group_header(label: &'static str, extra_margin: bool) -> impl IntoElement {
+    div()
+        .when(extra_margin, |d| d.mt_2())
+        .pt_1()
+        .px_2()
+        .text_xs()
+        .text_color(rgb(0x888888))
+        .child(label)
+}
+
+/// How many named presets are in each of `named_themes_grouped`'s two
+/// buckets — used both to decide which header(s) the picker's scrollable
+/// list needs and, in `picker_list_child_slot`, to keep `ScrollHandle`'s
+/// item indices (which count every child, headers included) lined up with
+/// `PickerEntry`'s own flat, header-free indices.
+fn picker_group_counts(cx: &App) -> (usize, usize) {
+    let (dark, light) = named_themes_grouped(cx);
+    (dark.len(), light.len())
+}
+
+/// Maps a named entry's position among `picker_entries`'s named entries
+/// alone (`rel_index`, i.e. its index there minus the 3 fixed shortcuts) to
+/// its actual child slot in the picker's rendered scrollable list, which
+/// also contains a "Dark" and/or "Light" header row interspersed — see
+/// `theme_picker_panel`.
+fn picker_list_child_slot(rel_index: usize, dark_count: usize, light_count: usize) -> usize {
+    if dark_count == 0 {
+        return rel_index + 1; // the list opens with "Light"'s own header
+    }
+    if rel_index < dark_count || light_count == 0 {
+        return rel_index + 1; // past only the "Dark" header
+    }
+    rel_index + 2 // past both headers
+}
+
+/// The picker's own colors — a fixed System-style (OS light/dark) palette,
+/// deliberately *not* drawn from `cx.theme()`: its job is choosing a theme
+/// for the rest of the app, so it neither restyles itself as choices scroll
+/// past nor reacts to the "App bg = titlebar" / "Switch thumb = Slider
+/// thumb" overrides that sit inside it.
+struct PickerPalette {
+    bg: Hsla,
+    fg: Hsla,
+    muted: Hsla,
+    border: Hsla,
+    selected_bg: Hsla,
+    selected_fg: Hsla,
+}
+
+impl PickerPalette {
+    /// The registry's own neutral Default Dark / Default Light colors.
+    fn for_system(dark: bool) -> Self {
+        let c = if dark { ThemeColor::dark() } else { ThemeColor::light() };
+        Self {
+            bg: c.background,
+            fg: c.foreground,
+            muted: c.muted_foreground,
+            border: c.border,
+            selected_bg: c.primary,
+            selected_fg: c.primary_foreground,
+        }
+    }
+}
+
+/// NumPad -/+ steps the active theme through the picker's
+/// entries, wherever keyboard focus happens to be.
+fn cycle_theme_on_key(
+    event: &KeystrokeEvent,
+    scroll: &ScrollHandle,
+    theme_follows_system: &Rc<Cell<bool>>,
+    match_switch_thumb_to_slider: &Rc<Cell<bool>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if event.keystroke.modifiers.modified() {
+        return;
+    }
+    // "add"/"subtract" are gpui's names for the NumPad +/- keys (it strips
+    // XKB's "kp_" prefix from "kp_add"/"kp_subtract").
+    let Some(step) = (match event.keystroke.key.as_str() {
+        "subtract" => Some(-1isize),
+        "add" => Some(1isize),
+        _ => None,
+    }) else {
+        return;
+    };
+    let entries = picker_entries(cx);
+    if entries.is_empty() {
+        return;
+    }
+    let theme = cx.theme();
+    let mode = theme.mode;
+    let name = if mode.is_dark() {
+        theme.dark_theme.name.clone()
+    } else {
+        theme.light_theme.name.clone()
+    };
+    let follows_system = theme_follows_system.get();
+    let current_index = entries
+        .iter()
+        .position(|e| e.is_active(follows_system, mode, &name))
+        .unwrap_or(0);
+    let len = entries.len() as isize;
+    let next_index = (current_index as isize + step).rem_euclid(len) as usize;
+    entries[next_index].apply(theme_follows_system, match_switch_thumb_to_slider.get(), window, cx);
+    if next_index >= 3 {
+        let (dark_count, light_count) = picker_group_counts(cx);
+        scroll.scroll_to_item(picker_list_child_slot(next_index - 3, dark_count, light_count));
+    }
+    // The theme changed under every view; repaint them all.
+    window.refresh();
+}
+
+/// A switch drawn from the picker's own fixed System palette — the library
+/// `Switch` takes its colors from the active theme, which is exactly what
+/// the picker is meant to stand apart from.
+fn picker_switch(
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    enabled: bool,
+    p: &PickerPalette,
+    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let (track_w, track_h, thumb) = (px(32.0), px(18.0), px(14.0));
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_2()
+        .py_1()
+        .when(!enabled, |d| d.opacity(0.5))
+        .when(enabled, |d| d.cursor_pointer().on_click(on_toggle))
+        .child(
+            div()
+                .w(track_w)
+                .h(track_h)
+                .flex_shrink_0()
+                .rounded_full()
+                .flex()
+                .items_center()
+                .px(px(2.0))
+                .bg(if checked { p.selected_bg } else { p.border })
+                .when(checked, |d| d.justify_end())
+                .child(div().size(thumb).rounded_full().bg(if checked { p.selected_fg } else { p.fg })),
+        )
+        .child(div().text_sm().text_color(p.fg).child(label))
+}
+
+/// Approximate height of the sheet's title row, in logical pixels.
+const SHEET_TITLE_ROW: f32 = 44.0;
+
+/// Opens the theme picker in a full-window-height sheet (the sheet's own
+/// default leaves a title-bar-sized gap above it, zeroed here).
+fn open_theme_sheet(window: &mut Window, cx: &mut Context<SettingsView>) {
+    Theme::update(cx, |theme| theme.sheet.margin_top = px(0.));
+    let entity = cx.weak_entity();
+    window.open_sheet(cx, move |sheet, window, cx| {
+        let Some(entity) = entity.upgrade() else {
+            return sheet;
+        };
+        let dark = ThemeMode::from(window.appearance()).is_dark();
+        // The sheet's body scrolls as a whole and gives its content no
+        // bounded height to fill, so pin the panel's height from the
+        // viewport instead (minus roughly the sheet's title row — a little
+        // short is harmless, it just leaves blank space under the list).
+        let panel_height = window.viewport_size().height - px(SHEET_TITLE_ROW);
+        let p = PickerPalette::for_system(dark);
+        let (bg, fg, border) = (p.bg, p.fg, p.border);
+        entity.update(cx, |view, cx| {
+            sheet.title("Theme").bg(bg).text_color(fg).border_color(border).px_0().child(theme_picker_panel(
+                &view.theme_picker_focus,
+                &view.theme_scroll,
+                view.use_titlebar_bg,
+                &view.theme_follows_system,
+                &view.match_switch_thumb_to_slider,
+                p,
+                panel_height,
+                cx,
+            ))
+        })
+    });
+}
+
+/// The theme picker, as the sheet's content. Top to bottom: the scrollable
+/// grouped list of named themes (takes all the spare height), then pinned
+/// below it — the hint, the System / Light / Dark shortcuts, and the two
+/// override switches.
+fn theme_picker_panel(
+    focus: &FocusHandle,
+    scroll: &ScrollHandle,
+    use_titlebar_bg: bool,
+    theme_follows_system: &Rc<Cell<bool>>,
+    match_switch_thumb_to_slider: &Rc<Cell<bool>>,
+    p: PickerPalette,
+    height: Pixels,
+    cx: &mut Context<SettingsView>,
+) -> impl IntoElement {
+    let entries = picker_entries(cx);
+    let theme = cx.theme();
+    let active_mode = theme.mode;
+    let active_name = if active_mode.is_dark() {
+        theme.dark_theme.name.clone()
+    } else {
+        theme.light_theme.name.clone()
+    };
+    let follows_system = theme_follows_system.get();
+    let active_index = entries
+        .iter()
+        .position(|e| e.is_active(follows_system, active_mode, &active_name));
+    let click_focus = focus.clone();
+    let (selected_bg, selected_fg) = (p.selected_bg, p.selected_fg);
+    let hover_bg = p.fg.opacity(0.12);
+
+    let shortcut_cell = |index: usize| {
+        let entry = PickerEntry::shortcut(index);
+        let is_active = Some(index) == active_index;
+        let click_focus = focus.clone();
+        let click_follows_system = theme_follows_system.clone();
+        let click_match_thumb = match_switch_thumb_to_slider.clone();
+        div()
+            .id(("theme-picker-shortcut", index))
+            .flex_1()
+            .text_xs()
+            .text_center()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .border_1()
+            .border_color(p.border)
+            .cursor_pointer()
+            .when(is_active, |row| row.bg(selected_bg).text_color(selected_fg))
+            .when(!is_active, |row| row.hover(|h| h.bg(hover_bg)))
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                window.focus(&click_focus, cx);
+                entry.apply(&click_follows_system, click_match_thumb.get(), window, cx);
+            })
+            .child(PickerEntry::shortcut(index).label())
+    };
+
+    let (dark_count, light_count) = picker_group_counts(cx);
+    let mut rows: Vec<AnyElement> = Vec::new();
+    for (rel_index, entry) in entries.into_iter().skip(3).enumerate() {
+        if rel_index == 0 {
+            let label = if dark_count > 0 { "Dark" } else { "Light" };
+            rows.push(theme_group_header(label, false).into_any_element());
+        }
+        if rel_index == dark_count && dark_count > 0 && light_count > 0 {
+            rows.push(theme_group_header("Light", true).into_any_element());
+        }
+        let index = rel_index + 3;
+        let is_active = Some(index) == active_index;
+        let PickerEntry::Named(config) = &entry else {
+            unreachable!("entries past the first three are all named presets")
+        };
+        let label = config.name.clone();
+        let row_focus = focus.clone();
+        let row_follows_system = theme_follows_system.clone();
+        let row_match_thumb = match_switch_thumb_to_slider.clone();
+        rows.push(
+            div()
+                .id(("theme-picker-row", index))
+                .text_xs()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .when(is_active, |row| row.bg(selected_bg).text_color(selected_fg))
+                .when(!is_active, |row| row.hover(|h| h.bg(hover_bg)))
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    window.focus(&row_focus, cx);
+                    entry.apply(&row_follows_system, row_match_thumb.get(), window, cx);
+                })
+                .child(label)
+                .into_any_element(),
+        );
+    }
+
+    div()
+        .id("theme-picker")
+        .track_focus(focus)
+        .w_full()
+        .h(height)
+        .flex()
+        .flex_col()
+        .gap_2()
+        .px_3()
+        .pb_3()
+        .capture_any_mouse_down(move |_, window, cx| window.focus(&click_focus, cx))
+        .child(div().flex().gap_1().children((0..3).map(shortcut_cell)))
+        .child(picker_switch(
+            "use-titlebar-bg",
+            "App bg = titlebar",
+            use_titlebar_bg,
+            detect_kde_titlebar_bg().is_some(),
+            &p,
+            cx.listener(|this, _, _, cx| {
+                this.use_titlebar_bg = !this.use_titlebar_bg;
+                cx.notify();
+            }),
+        ))
+        .child(picker_switch(
+            "match-switch-thumb-to-slider",
+            "Switch thumb = Slider thumb",
+            match_switch_thumb_to_slider.get(),
+            true,
+            &p,
+            cx.listener(|this, _, _, cx| {
+                let checked = !this.match_switch_thumb_to_slider.get();
+                this.match_switch_thumb_to_slider.set(checked);
+                // Re-applies the theme already active, just with the
+                // override's new state — so flipping this switch takes
+                // effect immediately.
+                let active_config = {
+                    let theme = cx.theme();
+                    if theme.mode.is_dark() {
+                        theme.dark_theme.clone()
+                    } else {
+                        theme.light_theme.clone()
+                    }
+                };
+                apply_theme_config(&active_config, checked, cx);
+                cx.notify();
+            }),
+        ))
+        .child(div().h(px(1.0)).bg(p.border))
+        .child(
+            div()
+                .text_xs()
+                .text_color(p.muted)
+                .child("NumPad +/- to cycle"),
+        )
+        .child(
+            div()
+                .id("theme-picker-list")
+                .track_scroll(scroll)
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .overflow_y_scroll()
+                .children(rows),
+        )
+}
+
 /// Height of [`SettingsView::tab_bar`].
 const TAB_BAR_HEIGHT: Pixels = px(44.0);
 
@@ -852,6 +1640,21 @@ enum Tab {
 }
 
 impl SettingsView {
+    /// Background for the tab bar / status bar: KDE's titlebar color when
+    /// "App bg = titlebar" is on (and detectable), else `fallback`.
+    fn chrome_bg(&self, fallback: Hsla, _cx: &App) -> Background {
+        Background::from(self.chrome_color(fallback))
+    }
+
+    fn chrome_color(&self, fallback: Hsla) -> Hsla {
+        if self.use_titlebar_bg {
+            if let Some(c) = detect_kde_titlebar_bg() {
+                return c.into();
+            }
+        }
+        fallback
+    }
+
     /// Settings | Logs.
     fn tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tab_button = |id: &'static str, label: &'static str, tab: Tab, cx: &mut Context<Self>| {
@@ -877,7 +1680,7 @@ impl SettingsView {
                 }))
                 .child(label)
         };
-        let bar_bg = Background::from(cx.theme().tab_bar);
+        let bar_bg = self.chrome_bg(cx.theme().tab_bar, cx);
         div()
             .flex_shrink_0()
             .w_full()
@@ -920,6 +1723,17 @@ impl SettingsView {
                                         cx.notify();
                                     })),
                             ),
+                    )
+                    // Opens the theme sheet. Palette for now; swap for
+                    // `IconName::PanelRight` if the sheet grows other content.
+                    .child(
+                        Button::new("open-theme-sheet")
+                            .icon(IconName::Palette)
+                            .ghost()
+                            .tooltip("Theme")
+                            .on_click(cx.listener(|_this, _event, window, cx| {
+                                open_theme_sheet(window, cx);
+                            })),
                     ),
             )
     }
@@ -956,7 +1770,20 @@ impl Render for SettingsView {
             .flex_1()
             .min_h(px(0.))
             .w_full()
-            .bg(Background::from(cx.theme().background))
+            // Pulled from the active theme (not a hard-coded dark palette
+            // ported from the old egui window) so picking a theme in the
+            // picker actually reskins the app, not just the picker itself —
+            // or, with the (temporary) "App bg = titlebar" switch on,
+            // from KDE's own titlebar color instead (see
+            // `detect_kde_titlebar_bg`), falling back to the theme's
+            // background if that switch is on but detection fails.
+            .bg(if self.use_titlebar_bg {
+                detect_kde_titlebar_bg()
+                    .map(Background::from)
+                    .unwrap_or_else(|| Background::from(cx.theme().background))
+            } else {
+                Background::from(cx.theme().background)
+            })
             .text_color(cx.theme().foreground)
             .when(self.tab == Tab::Settings, |content| content.child(
             div()

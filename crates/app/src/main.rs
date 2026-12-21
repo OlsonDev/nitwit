@@ -10,7 +10,7 @@
 mod settings_view;
 mod tray;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -18,6 +18,7 @@ use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
+use gpui_kit::component::Root;
 use gpui_kit::*;
 
 use settings_view::SettingsView;
@@ -77,9 +78,15 @@ fn spawn_show_listener(listener: UnixListener, show_tx: Sender<()>) {
 
 /// Opens the window if it isn't already, or raises it to the front if it is.
 ///
+/// `theme_follows_system` is `SettingsView`'s own flag for whether its theme
+/// picker's "System" entry is in effect — see that field's doc comment for
+/// why it lives here, outside the view, rather than just on it: this window
+/// closes and reopens freely (its view is rebuilt from scratch each time,
+/// below), and the picker's System/manual choice needs to survive that.
 fn show_or_open_window(
     cx: &mut App,
     handle_cell: &Rc<RefCell<Option<AnyWindowHandle>>>,
+    theme_follows_system: &Rc<Cell<bool>>,
 ) {
     cx.activate(true);
 
@@ -94,6 +101,7 @@ fn show_or_open_window(
     }
 
     let cell = Rc::clone(handle_cell);
+    let theme_follows_system = Rc::clone(theme_follows_system);
     let task = gpui_kit::open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -111,7 +119,14 @@ fn show_or_open_window(
         },
         cx,
         move |window, cx| {
-            cx.new(|cx| SettingsView::new(window, cx))
+            // Wrapped in `Root` (rather than bare `SettingsView`) so the
+            // window has somewhere for `gpui_kit::component`'s overlay
+            // plugins to mount — the Theme button opens the picker in a
+            // `Sheet`, which needs this to exist at all, or
+            // `WindowExt::open_sheet` panics looking for it (`Root::read`'s
+            // `.expect("window must have a Base Root")`).
+            let view = cx.new(|cx| SettingsView::new(window, cx, theme_follows_system));
+            cx.new(|cx| Root::new(view, window, cx))
         },
     );
     cx.spawn(async move |_cx| {
@@ -126,6 +141,7 @@ fn spawn_show_channel_pump(
     cx: &mut App,
     show_rx: Receiver<()>,
     handle_cell: Rc<RefCell<Option<AnyWindowHandle>>>,
+    theme_follows_system: Rc<Cell<bool>>,
 ) {
     cx.spawn(async move |cx| {
         loop {
@@ -137,7 +153,7 @@ fn spawn_show_channel_pump(
                 show_requested = true;
             }
             if show_requested {
-                cx.update(|cx| show_or_open_window(cx, &handle_cell));
+                cx.update(|cx| show_or_open_window(cx, &handle_cell, &theme_follows_system));
             }
         }
     })
@@ -176,6 +192,8 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
+            // TEMPORARY — see the doc comment on `load_bundled_themes` itself.
+            settings_view::load_bundled_themes(cx);
             // GPUI's default on Linux is `QuitMode::LastWindowClosed` — closing
             // the settings window would otherwise end the whole process, tray
             // and all. `Explicit` means only `cx.quit()`/the tray's own Exit
@@ -198,6 +216,9 @@ fn main() {
             // in the tray once it's autostarted at login. The window only
             // opens in response to a tray click/menu item or a later launch
             // pinging the single-instance socket, both via `show_rx`.
-            spawn_show_channel_pump(cx, show_rx, handle_cell);
+            // Starts following the desktop's own preference — see
+            // `SettingsView::theme_follows_system`.
+            let theme_follows_system = Rc::new(Cell::new(true));
+            spawn_show_channel_pump(cx, show_rx, handle_cell, theme_follows_system);
         });
 }
