@@ -1,6 +1,13 @@
 //! System tray icon, via the `StatusNotifierItem` D-Bus protocol (no Qt/GTK
 //! dependency). Toggling "Enabled" just writes the shared config file; the
 //! daemon picks the change up on its own via its file watcher.
+//!
+//! Runs on its own thread (`ksni::TrayService::spawn`), separate from the
+//! gpui-kit window's event loop on the main thread. "Open Nitwit" and a left
+//! click both just push onto `show_tx` — see `main.rs` for how the gpui side
+//! polls that channel to open/raise the window in-process.
+
+use std::sync::mpsc::Sender;
 
 use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
 use ksni::{Icon, MenuItem, ToolTip, Tray};
@@ -45,8 +52,9 @@ fn build_icons() -> Vec<Icon> {
         .collect()
 }
 
-struct NitwitTray {
-    config: Config,
+pub struct NitwitTray {
+    pub config: Config,
+    pub show_tx: Sender<()>,
 }
 
 impl Tray for NitwitTray {
@@ -86,7 +94,7 @@ impl Tray for NitwitTray {
     /// Primary activation — a single left click on most trays (confirmed
     /// against other tray apps on this system, not a double-click).
     fn activate(&mut self, _x: i32, _y: i32) {
-        open_app_window();
+        let _ = self.show_tx.send(());
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -94,7 +102,9 @@ impl Tray for NitwitTray {
         vec![
             StandardItem {
                 label: "Open Nitwit".into(),
-                activate: Box::new(|_: &mut Self| open_app_window()),
+                activate: Box::new(|this: &mut Self| {
+                    let _ = this.show_tx.send(());
+                }),
                 ..Default::default()
             }
             .into(),
@@ -120,7 +130,7 @@ impl Tray for NitwitTray {
                 activate: Box::new(|this: &mut NitwitTray| {
                     this.config.enabled = !this.config.enabled;
                     if let Err(e) = this.config.save() {
-                        eprintln!("nitwit-tray: failed to save config: {e:#}");
+                        eprintln!("nitwit-app: tray failed to save config: {e:#}");
                     }
                 }),
                 ..Default::default()
@@ -142,7 +152,7 @@ fn set_bias(this: &mut NitwitTray, value: f64) {
     let rounded = (value / BIAS_FINE_STEP).round() * BIAS_FINE_STEP;
     this.config.bias = rounded.clamp(BIAS_MIN, BIAS_MAX);
     if let Err(e) = this.config.save() {
-        eprintln!("nitwit-tray: failed to save config: {e:#}");
+        eprintln!("nitwit-app: tray failed to save config: {e:#}");
     }
 }
 
@@ -229,61 +239,5 @@ fn bias_direction_submenu(current: f64, direction: BiasDirection) -> SubMenu<Nit
         label: label.into(),
         submenu: items,
         ..Default::default()
-    }
-}
-
-/// Opens (or focuses) the app window — used for both a left-click on the
-/// tray icon and the "Open Nitwit" menu item. Looks for it next to this
-/// binary rather than assuming it's on `$PATH` — works whether both are
-/// installed together in `~/.local/bin` or just built side by side in
-/// `target/debug`. Always
-/// spawns unconditionally: if an instance is already running (even
-/// hidden), its own single-instance check notices, asks it to show itself,
-/// and this new process exits immediately — there's never a second window.
-fn open_app_window() {
-    let exe = match std::env::current_exe() {
-        Ok(exe) => exe,
-        Err(e) => {
-            eprintln!("nitwit-tray: couldn't locate own executable: {e:#}");
-            return;
-        }
-    };
-    let Some(dir) = exe.parent() else {
-        eprintln!("nitwit-tray: executable path has no parent directory");
-        return;
-    };
-    match std::process::Command::new(dir.join("nitwit-app-window")).spawn() {
-        Ok(mut child) => {
-            // Dropping a `Child` doesn't reap it — without this, every
-            // redundant launch (the tray's own single-instance handoff: a
-            // click while the window is already open just asks it to show
-            // itself and exits right away) would leave a permanent zombie
-            // behind for as long as the tray keeps running, since nothing
-            // else ever calls `wait` on it. A short-lived thread per spawn
-            // is simplest here; these launches are rare (user clicks), not
-            // a hot path worth pooling.
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
-        Err(e) => eprintln!("nitwit-tray: failed to launch app window: {e:#}"),
-    }
-}
-
-fn main() -> anyhow::Result<()> {
-    let config = Config::load()?;
-    let tray = NitwitTray { config };
-    let service = ksni::TrayService::new(tray);
-    let handle = service.handle();
-    service.spawn();
-
-    // React to external config changes (e.g. the app window editing a slider)
-    // by refreshing the tray's own copy and icon.
-    let _watcher = Config::watch(move |new_cfg| {
-        handle.update(|tray: &mut NitwitTray| tray.config = new_cfg);
-    })?;
-
-    loop {
-        std::thread::sleep(std::time::Duration::from_secs(3600));
     }
 }

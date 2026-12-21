@@ -1,15 +1,16 @@
 [package]
-name = "nitwit-app-window"
+name = "nitwit-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "nitwit-app-window"
+name = "nitwit-app"
 path = "src/main.rs"
 
 [dependencies]
 anyhow = { workspace = true }
 nitwit-common = { path = "../common" }
-eframe = "0.28"
-egui = "0.28"
+gpui-kit = "1.0.0"
+ksni = "0.2"
+image = { version = "0.25", default-features = false }

@@ -1,0 +1,715 @@
+//! The settings window content — gpui-kit port of the old egui sliders.
+//!
+//! Visual-parity-first pass: Settings only (no Logs tab yet — that depends
+//! on structured daemon logging that doesn't exist yet and is deliberately
+//! deferred).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use image::Frame;
+
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::ActiveTheme;
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::base::Disableable;
+use gpui_kit::*;
+
+use nitwit_common::captured_brightness_shm::CapturedBrightnessShm;
+use nitwit_common::{Config, GrayThumb};
+
+const POLL_INTERVAL: Duration = Duration::from_millis(150);
+
+/// A fixed window size, generous enough to fit all of today's content without
+/// scrolling (unlike the old egui window, which measured its own panels'
+/// rendered height every frame and resized to match exactly — gpui-kit's
+/// layout is flex-based rather than frame-by-frame-measured, so this port
+/// doesn't auto-fit). The content area also scrolls (see `render`) as a
+/// safety net against this estimate being wrong, rather than something to
+/// rely on day to day.
+pub fn window_size() -> Size<Pixels> {
+    size(px(680.0), px(820.0))
+}
+
+fn connected_state_path() -> std::path::PathBuf {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+    dir.join("nitwit-app-window.connected")
+}
+
+fn load_connected_state() -> bool {
+    std::fs::read_to_string(connected_state_path()).is_ok_and(|s| s.trim() == "1")
+}
+
+fn save_connected_state(connected: bool) {
+    if connected {
+        let _ = std::fs::write(connected_state_path(), "1");
+    } else {
+        let _ = std::fs::remove_file(connected_state_path());
+    }
+}
+
+pub struct SettingsView {
+    config: Config,
+
+    shm: Option<CapturedBrightnessShm>,
+    connected: bool,
+    webcam_images: Vec<Arc<RenderImage>>,
+    screen_images: Vec<Arc<RenderImage>>,
+
+    brightness_range: Entity<SliderState>,
+    bias: Entity<SliderState>,
+    smoothing: Entity<SliderState>,
+    battery_throttle: Entity<SliderState>,
+    battery_sleep: Entity<SliderState>,
+    battery_resume: Entity<SliderState>,
+
+    /// One focus handle per slider, owned by us — see `focusable_slider`
+    /// for why: the component library's own `Slider` creates its own
+    /// internal handle with no way to hand it one of ours.
+    brightness_range_focus: FocusHandle,
+    bias_focus: FocusHandle,
+    smoothing_focus: FocusHandle,
+    battery_throttle_focus: FocusHandle,
+    battery_sleep_focus: FocusHandle,
+    battery_resume_focus: FocusHandle,
+
+    /// Button implements `InteractiveElement` directly, so (unlike the
+    /// sliders) it can just take one of ours as-is.
+    connect_focus: FocusHandle,
+
+    /// Same situation as the sliders — `Switch` has no hook to take an
+    /// external handle and has no keyboard support of its own at all (no
+    /// Enter/Space activation like `Button` gets for free), so the wrapping
+    /// div in `render` owns focus and reimplements Enter/Space toggling.
+    enabled_focus: FocusHandle,
+
+    _subscriptions: Vec<Subscription>,
+}
+
+impl SettingsView {
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let config = Config::load().unwrap_or_default();
+
+        let shm = match CapturedBrightnessShm::open() {
+            Ok(shm) => Some(shm),
+            Err(e) => {
+                eprintln!(
+                    "nitwit-app: captured-brightness shared memory unavailable (is the daemon running?): {e:#}"
+                );
+                None
+            }
+        };
+
+        // `SliderState` defaults to `step(1.0)` — fine for the 0..100 percent
+        // sliders below, but far too coarse for bias/smoothing's sub-1.0
+        // ranges (it was rounding them to just 2-3 reachable positions).
+        let brightness_range = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(100.0)
+                .step(1.0)
+                .default_value((
+                    (config.min_brightness_frac * 100.0) as f32,
+                    (config.max_brightness_frac * 100.0) as f32,
+                ))
+        });
+        let bias = cx.new(|_| {
+            SliderState::new()
+                .min(0.2)
+                .max(1.5)
+                .step(0.01)
+                .default_value(config.bias as f32)
+        });
+        let smoothing = cx.new(|_| {
+            SliderState::new()
+                .min(0.05)
+                .max(1.0)
+                .step(0.01)
+                .default_value(config.ema_alpha as f32)
+        });
+        let battery_throttle = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(100.0)
+                .step(1.0)
+                .default_value(config.battery_low_pct as f32)
+        });
+        let battery_sleep = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(100.0)
+                .step(1.0)
+                .default_value(config.low_battery_sleep_pct as f32)
+        });
+        let battery_resume = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(100.0)
+                .step(1.0)
+                .default_value(config.resume_pct as f32)
+        });
+
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe(&brightness_range, |this, _state, event, cx| {
+            if let SliderEvent::Release(v) = event {
+                this.config.min_brightness_frac = v.start() as f64 / 100.0;
+                this.config.max_brightness_frac = v.end() as f64 / 100.0;
+                this.save_config();
+                cx.notify();
+            }
+        }));
+        subscriptions.push(cx.subscribe(&bias, |this, _state, event, cx| {
+            if let SliderEvent::Release(v) = event {
+                this.config.bias = v.end() as f64;
+                this.save_config();
+                cx.notify();
+            }
+        }));
+        subscriptions.push(cx.subscribe(&smoothing, |this, _state, event, cx| {
+            if let SliderEvent::Release(v) = event {
+                this.config.ema_alpha = v.end() as f64;
+                this.save_config();
+                cx.notify();
+            }
+        }));
+        subscriptions.push(cx.subscribe(&battery_throttle, |this, _state, event, cx| {
+            if let SliderEvent::Release(v) = event {
+                this.config.battery_low_pct = v.end() as f64;
+                this.save_config();
+                cx.notify();
+            }
+        }));
+        subscriptions.push(cx.subscribe(&battery_sleep, |this, _state, event, cx| {
+            if let SliderEvent::Release(v) = event {
+                this.config.low_battery_sleep_pct = v.end() as f64;
+                this.save_config();
+                cx.notify();
+            }
+        }));
+        subscriptions.push(cx.subscribe(&battery_resume, |this, _state, event, cx| {
+            if let SliderEvent::Release(v) = event {
+                this.config.resume_pct = v.end() as f64;
+                this.save_config();
+                cx.notify();
+            }
+        }));
+
+        let mut view = Self {
+            config,
+            shm,
+            connected: false,
+            webcam_images: Vec::new(),
+            screen_images: Vec::new(),
+            brightness_range,
+            bias,
+            smoothing,
+            battery_throttle,
+            battery_sleep,
+            battery_resume,
+            // `.tab_stop(true)` on the handles below that are the *only*
+            // tab stop for their control: a `FocusHandle` defaults to *not*
+            // being one (confirmed in gpui's own source — `tab_stop: false`
+            // is `FocusHandle::new`'s literal default), so without it
+            // `.track_focus` alone only makes an element focusable by a
+            // direct click or `window.focus` call — Tab and Shift+Tab
+            // silently skip right over it. That's why Tab used to jump
+            // straight to the one handle a library component creates for
+            // itself (those do set `tab_stop(true)` internally) regardless
+            // of where keyboard focus logically was in our own layout —
+            // confirmed live when a library `Slider` was temporarily
+            // stacked next to ours for comparison and Tab/Shift+Tab skipped
+            // both of our thumbs to land on it.
+            //
+            // `bias_focus`/`smoothing_focus`/the three battery ones
+            // deliberately do *not* get `tab_stop(true)`: each wraps a
+            // library `gpui_component::slider::Slider`, which (confirmed by
+            // reading its own `render`) always creates its own internal
+            // handle with `tab_stop(true)` and a matching focus ring,
+            // whether or not it's given an external one to render inside.
+            // Making ours a tab stop too gave each of these sliders *two*
+            // of them — Tab landed on ours first (no ring, since the ring
+            // is keyed to the library's own hidden handle) and a second Tab
+            // was needed to reach the one that actually shows it — confirmed
+            // live. Leaving ours a plain (non-tab-stop) click target makes
+            // the library's own handle the slider's one real tab stop
+            // again; ours still exists only to catch a direct click (so
+            // keyboard input dispatches *somewhere* on it right away) and
+            // still drives the same `SliderState`, just invisibly.
+            brightness_range_focus: cx.focus_handle().tab_stop(true),
+            bias_focus: cx.focus_handle(),
+            smoothing_focus: cx.focus_handle(),
+            battery_throttle_focus: cx.focus_handle(),
+            battery_sleep_focus: cx.focus_handle(),
+            battery_resume_focus: cx.focus_handle(),
+            connect_focus: cx.focus_handle().tab_stop(true),
+            enabled_focus: cx.focus_handle().tab_stop(true),
+            _subscriptions: subscriptions,
+        };
+        // Closing the window now actually exits the process, so a reconnect
+        // on the next launch needs this to pick back up where the last one
+        // left off, rather than always starting cold.
+        if load_connected_state() {
+            view.set_connected(true);
+        }
+
+        let _ = window;
+        Self::spawn_poll(cx);
+        view
+    }
+
+    fn save_config(&self) {
+        if let Err(e) = self.config.save() {
+            eprintln!("nitwit-app: failed to save config: {e:#}");
+        }
+    }
+
+    fn set_connected(&mut self, connected: bool) {
+        self.connected = connected;
+        save_connected_state(connected);
+        if let Some(shm) = &self.shm {
+            shm.set_captured_brightness_requested(connected);
+        }
+        if !connected {
+            self.webcam_images.clear();
+            self.screen_images.clear();
+        }
+    }
+
+    fn spawn_poll(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(POLL_INTERVAL).await;
+                let alive = this
+                    .update(cx, |view, cx| {
+                        if view.connected {
+                            if let Some(shm) = &view.shm {
+                                let (_, webcam_thumbs, _, screen_thumbs) = shm.read_snapshot();
+                                view.webcam_images =
+                                    webcam_thumbs.iter().map(thumb_to_image).collect();
+                                view.screen_images =
+                                    screen_thumbs.iter().map(thumb_to_image).collect();
+                            }
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+}
+
+impl Drop for SettingsView {
+    fn drop(&mut self) {
+        // The window closing no longer exits the process (the tray keeps
+        // running) — unlike the old standalone egui app, so this only
+        // clears the shared-memory "please capture extra data" flag, not
+        // any process-wide cleanup.
+        if let Some(shm) = &self.shm {
+            shm.set_captured_brightness_requested(false);
+        }
+    }
+}
+
+/// The smallest a texture we upload is allowed to be on its longer side.
+/// `gpui_renderer_wgpu` hard-codes bilinear sampling (no per-image override
+/// is exposed) and packs images into a shared texture atlas; stretching a
+/// source as tiny as the deepest mip levels (down to a few pixels) up to a
+/// tile's on-screen size lets that sampling pick up neighboring, unrelated
+/// atlas content right at the edges, worse the smaller the source — and
+/// since a fresh texture uploads every poll tick, which bit of neighbor
+/// bleeds in shifts each time, seen as flicker at the edges and, for the
+/// tiniest levels, a gradient across the whole tile instead of one solid
+/// color. Upscaling first ourselves, with no interpolation, doesn't remove
+/// the bleed, but shrinks it to a sliver of a much bigger source instead of
+/// most of a tiny one.
+///
+/// What this needs to clear is the tile's size in *device* pixels, not
+/// logical ones — gpui scales logical pixels up by the display's own scale
+/// factor before this ever reaches the renderer (confirmed live on this
+/// machine's 1.6x-scaled display: `THUMBNAIL_WIDTH` at its old 82px already
+/// became ~131 device px, just over the floor that used to be here, which
+/// is why growing it to 120px, ~192 device px, made the bleed/flicker
+/// markedly more visible rather than introducing it from nothing). 256
+/// keeps real headroom over that for this and any reasonably larger
+/// thumbnail size or display scale.
+const MIN_TEXTURE_SIZE: u32 = 256;
+
+/// Converts a `GrayThumb`'s raw single-channel bitmap into a GPUI texture,
+/// replicated across R/G/B with full alpha (gpui's own image loader swaps
+/// the R and B bytes to get the BGRA order its renderer expects, but R and B
+/// are already equal here, so that swap is a no-op and can be skipped), and
+/// nearest-neighbor-upscaled to at least [`MIN_TEXTURE_SIZE`] on its longer
+/// side (see its docs for why) — a no-op for any level already that large.
+fn thumb_to_image(thumb: &GrayThumb) -> Arc<RenderImage> {
+    let longer_side = thumb.width.max(thumb.height).max(1);
+    let scale = (MIN_TEXTURE_SIZE / longer_side).max(1);
+    let out_w = thumb.width * scale;
+    let out_h = thumb.height * scale;
+
+    let mut rgba = Vec::with_capacity((out_w * out_h * 4) as usize);
+    for y in 0..out_h {
+        let src_y = y / scale;
+        for x in 0..out_w {
+            let src_x = x / scale;
+            let p = thumb.pixels[(src_y * thumb.width + src_x) as usize];
+            rgba.extend_from_slice(&[p, p, p, 255]);
+        }
+    }
+    let buffer = image::RgbaImage::from_raw(out_w, out_h, rgba)
+        .expect("upscaled buffer's dimensions should match its pixel data length");
+    Arc::new(RenderImage::new(vec![Frame::new(buffer)]))
+}
+
+/// Fixed geometry of one [`thumbnail_cell`] — a literal pixel size, not
+/// `flex_1`: with `flex_1` (`flex-basis: 0`, confirmed in gpui's own
+/// `Styled::flex_1`), a cell's own width is already content-independent, but
+/// it's still a *fraction of the row's available width*, which the row's
+/// own vertical scrollbar appearing or disappearing — e.g. because
+/// disconnecting changes the window's total content height across the
+/// scrollbar-visibility threshold — can itself change from one state to the
+/// other. A fixed width sidesteps that entirely: it can't be a fraction of
+/// something that moves if it was never a fraction of anything.
+const THUMBNAIL_WIDTH: Pixels = px(120.0);
+const THUMBNAIL_HEIGHT: Pixels = px(90.0);
+
+/// A placeholder tile's background when it has no image yet — faint rather
+/// than a flat mid-gray, and on the *opposite* side of the active theme's
+/// own lightness from its content, so it still reads as "empty" in both a
+/// light and a dark theme instead of looking right only in whichever one
+/// `0x3a3a3a` happened to suit.
+fn thumbnail_placeholder_bg(dark_theme: bool) -> Hsla {
+    if dark_theme { hsla(0., 0., 1., 0.1) } else { hsla(0., 0., 0., 0.1) }
+}
+
+/// One thumbnail cell, showing the real captured bitmap stretched to fill
+/// regardless of its source aspect ratio (the last, 1x1 pyramid stage
+/// shouldn't be stretched into a square the way preserving aspect ratio
+/// would do), or a faint placeholder when nothing has been captured yet
+/// (e.g. right after Connect, before the first poll). `overflow_hidden`
+/// matters here: without it, the image can paint past this element's edges
+/// into its neighbors.
+fn thumbnail_cell(image: Option<&Arc<RenderImage>>, placeholder_bg: Hsla) -> impl IntoElement {
+    let tile = div()
+        .flex_shrink_0()
+        .w(THUMBNAIL_WIDTH)
+        .h(THUMBNAIL_HEIGHT)
+        .overflow_hidden()
+        .bg(placeholder_bg);
+    match image {
+        Some(image) => tile.child(img(image.clone()).size_full().object_fit(ObjectFit::Fill)),
+        None => tile,
+    }
+}
+
+/// A row of 5 [`thumbnail_cell`]s.
+fn thumbnail_row(images: &[Arc<RenderImage>], placeholder_bg: Hsla) -> AnyElement {
+    div()
+        .flex()
+        .justify_between()
+        .children((0..5).map(|i| thumbnail_cell(images.get(i), placeholder_bg)))
+        .into_any_element()
+}
+
+/// The webcam and screen capture rows together.
+fn capture_rows(
+    webcam_images: &[Arc<RenderImage>],
+    screen_images: &[Arc<RenderImage>],
+    placeholder_bg: Hsla,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(thumbnail_row(webcam_images, placeholder_bg))
+        .child(thumbnail_row(screen_images, placeholder_bg))
+}
+
+/// How far a key moves a slider's value: an arrow `step`, Page Up/Down ten
+/// of them, Home/End the whole range — mirrors the mapping
+/// `gpui_base::slider::SliderState`'s own (private) key handling uses,
+/// minus the axis/RTL cases our always-horizontal sliders don't hit.
+fn slider_key_delta(key: &str, step: f32, min: f32, max: f32) -> Option<f32> {
+    match key {
+        "left" | "down" => Some(-step),
+        "right" | "up" => Some(step),
+        "pagedown" => Some(-step * 10.0),
+        "pageup" => Some(step * 10.0),
+        "home" => Some(-(max - min)),
+        "end" => Some(max - min),
+        _ => None,
+    }
+}
+
+/// Wraps a single-value slider in a focus handle we fully own, so a click or
+/// drag can retain keyboard focus on it and the arrow/Page/Home/End keys can
+/// then adjust it — without this, the mouse can change a slider's value but
+/// the keyboard keeps acting on whatever was focused before (or nothing),
+/// same bug the old egui window had.
+///
+/// The component-level `Slider` (`gpui_kit::component::slider::Slider`,
+/// what `slider` is here) creates its *own* internal focus handle on first
+/// render, keyed by its position in the element tree at that moment — which
+/// differs from this function's own position, so reconstructing that key
+/// from out here to focus the "same" handle doesn't actually land on it (two
+/// different handles end up with the same key-tuple but different
+/// tree-position prefixes, so they're not the same handle at all; confirmed
+/// live — focusing the reconstructed one didn't make arrow keys do
+/// anything). There's no public way to hand the component's `Slider` one of
+/// our own handles instead, so this sidesteps it rather than the value: it
+/// owns focus and keyboard input itself, driving the *same* `SliderState`
+/// directly via its public (if `#[doc(hidden)]`) `step_thumb`, which is
+/// exactly what the component's hidden handle would have called internally.
+fn focusable_slider(
+    focus: &FocusHandle,
+    state: Entity<SliderState>,
+    slider: Slider,
+) -> impl IntoElement {
+    let click_focus = focus.clone();
+    let key_state = state;
+    div()
+        .track_focus(focus)
+        .flex_1()
+        .capture_any_mouse_down(move |_, window, cx| window.focus(&click_focus, cx))
+        .on_key_down(move |event, window, cx| {
+            if event.keystroke.modifiers.modified() {
+                return;
+            }
+            let (step, min, max) = {
+                let s = key_state.read(cx);
+                (s.step_value(), s.min_value(), s.max_value())
+            };
+            if let Some(delta) = slider_key_delta(&event.keystroke.key, step, min, max) {
+                key_state.update(cx, |s, cx| s.step_thumb(false, delta, window, cx));
+            }
+        })
+        .child(slider)
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let connect_label = if self.connected {
+            "Disconnect"
+        } else {
+            "Connect"
+        };
+        let shm_available = self.shm.is_some();
+        let connected = self.connected;
+        let placeholder_bg = thumbnail_placeholder_bg(cx.theme().mode.is_dark());
+
+        // The outer div fills whatever the window's actual current size is
+        // (not the fixed `window_size()` constant) so the background always
+        // covers the whole window, including if it's resized larger than
+        // that constant — `is_resizable: false` is meant to prevent that in
+        // the first place, but this doesn't depend on that holding. The
+        // inner div scrolls, as a safety net against misjudging the
+        // content's actual height rather than something to rely on day to
+        // day — this window isn't meant to invite scrolling.
+        div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .child(
+        div()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .bg(Background::from(cx.theme().background))
+            .text_color(cx.theme().foreground)
+            .child(
+            div()
+            .id("settings-scroll")
+            .flex()
+            .flex_col()
+            .size_full()
+            .gap_4()
+            .p_4()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(section_heading("Brightness"))
+                    .child(
+                        div()
+                            .track_focus(&self.enabled_focus)
+                            .capture_any_mouse_down({
+                                let handle = self.enabled_focus.clone();
+                                move |_, window, cx| window.focus(&handle, cx)
+                            })
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    this.config.enabled = !this.config.enabled;
+                                    this.save_config();
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                Switch::new("enabled")
+                                    .checked(self.config.enabled)
+                                    .label("Enabled")
+                                    .on_change(cx.listener(|this, checked, _window, cx| {
+                                        this.config.enabled = *checked;
+                                        this.save_config();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child({
+                let v = self.brightness_range.read(cx).value();
+                let stacked = focusable_slider(
+                    &self.brightness_range_focus,
+                    self.brightness_range.clone(),
+                    Slider::new(&self.brightness_range),
+                );
+                labeled_row(
+                    "Brightness range",
+                    None,
+                    stacked,
+                    format!("{}–{}", pct_text(v.start()), pct_text(v.end())),
+                )
+            })
+            .child({
+                let value = decimal_text(self.bias.read(cx).value().end());
+                let slider = focusable_slider(
+                    &self.bias_focus,
+                    self.bias.clone(),
+                    Slider::new(&self.bias),
+                );
+                labeled_row("Bias (Dim ↔ Bright)", None, slider, value)
+            })
+            .child(section_heading("Responsiveness"))
+            .child({
+                let value = decimal_text(self.smoothing.read(cx).value().end());
+                let slider = focusable_slider(
+                    &self.smoothing_focus,
+                    self.smoothing.clone(),
+                    Slider::new(&self.smoothing),
+                );
+                labeled_row("Smoothing", None, slider, value)
+            })
+            .child(section_heading("Battery behavior"))
+            .child({
+                let value = pct_text(self.battery_throttle.read(cx).value().end());
+                let slider = focusable_slider(
+                    &self.battery_throttle_focus,
+                    self.battery_throttle.clone(),
+                    Slider::new(&self.battery_throttle),
+                );
+                labeled_row("Throttle below", None, slider, value)
+            })
+            .child({
+                let value = pct_text(self.battery_sleep.read(cx).value().end());
+                let slider = focusable_slider(
+                    &self.battery_sleep_focus,
+                    self.battery_sleep.clone(),
+                    Slider::new(&self.battery_sleep),
+                );
+                labeled_row("Sleep below", None, slider, value)
+            })
+            .child({
+                let value = pct_text(self.battery_resume.read(cx).value().end());
+                let slider = focusable_slider(
+                    &self.battery_resume_focus,
+                    self.battery_resume.clone(),
+                    Slider::new(&self.battery_resume),
+                );
+                labeled_row("Resume at", None, slider, value)
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(section_heading("Captured brightness"))
+                    .child(
+                        Button::new("connect")
+                            .label(connect_label)
+                            .disabled(!shm_available)
+                            .with_variant(if connected {
+                                ButtonVariant::Ghost
+                            } else {
+                                ButtonVariant::Default
+                            })
+                            .track_focus(&self.connect_focus)
+                            .on_click(cx.listener(move |this, _event, window, cx| {
+                                this.set_connected(!connected);
+                                window.focus(&this.connect_focus, cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(capture_rows(
+                &self.webcam_images,
+                &self.screen_images,
+                placeholder_bg,
+            )),
+            ),
+        )
+    }
+}
+
+fn section_heading(text: &'static str) -> impl IntoElement {
+    div().text_lg().child(text)
+}
+
+/// A slider with its label above and its current value in a fixed-width
+/// column to the right — standing in for the old egui `DragValue` next to
+/// each slider, so there's still a definite number to check a drag against.
+fn labeled_row(
+    label: &'static str,
+    hint: Option<&'static str>,
+    slider: impl IntoElement,
+    value_text: String,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .items_baseline()
+                .gap_2()
+                .child(div().text_sm().child(label))
+                .when_some(hint, |row, hint| {
+                    row.child(div().text_xs().text_color(rgb(0x888888)).child(hint))
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(slider)
+                .child(
+                    div()
+                        .w(px(90.0))
+                        .flex_shrink_0()
+                        .text_sm()
+                        .text_right()
+                        .whitespace_nowrap()
+                        .child(value_text),
+                ),
+        )
+}
+
+fn pct_text(value: f32) -> String {
+    format!("{}%", value.round() as i32)
+}
+
+fn decimal_text(value: f32) -> String {
+    format!("{value:.2}")
+}
