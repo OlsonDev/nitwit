@@ -59,6 +59,19 @@ pub struct SettingsView {
     connected: bool,
     webcam_images: Vec<Arc<RenderImage>>,
     screen_images: Vec<Arc<RenderImage>>,
+    /// How many consecutive polls each row's most detailed level has come
+    /// back byte-identical to the one before — see `STALE_AFTER_POLLS` and
+    /// `spawn_poll`. There's no daemon-reported "still waiting on the
+    /// portal" state to read directly (the daemon's own reconnect handshake
+    /// doesn't publish one), so this is a heuristic standing in for it: real
+    /// sensor noise makes an unchanged *webcam* run effectively impossible,
+    /// so in practice this only ever fires for the screen row, exactly when
+    /// it's frozen on a stale frame (e.g. the lock screen, while KWin
+    /// re-prompts for screen-share permission after an unlock).
+    webcam_unchanged_polls: u32,
+    screen_unchanged_polls: u32,
+    last_webcam_level0: Option<Vec<u8>>,
+    last_screen_level0: Option<Vec<u8>>,
 
     brightness_range: Entity<SliderState>,
     bias: Entity<SliderState>,
@@ -207,6 +220,10 @@ impl SettingsView {
             connected: false,
             webcam_images: Vec::new(),
             screen_images: Vec::new(),
+            webcam_unchanged_polls: 0,
+            screen_unchanged_polls: 0,
+            last_webcam_level0: None,
+            last_screen_level0: None,
             brightness_range,
             bias,
             smoothing,
@@ -279,6 +296,25 @@ impl SettingsView {
         if !connected {
             self.webcam_images.clear();
             self.screen_images.clear();
+            self.webcam_unchanged_polls = 0;
+            self.screen_unchanged_polls = 0;
+            self.last_webcam_level0 = None;
+            self.last_screen_level0 = None;
+        }
+    }
+
+    /// Tracks a row's own `*_unchanged_polls`/`last_*_level0` pair — see
+    /// their doc comment — given this poll's most detailed level, `None` if
+    /// this row captured no levels at all this tick.
+    fn track_staleness(unchanged_polls: &mut u32, last_level0: &mut Option<Vec<u8>>, thumbs: &[GrayThumb]) {
+        let Some(level0) = thumbs.first().map(|t| &t.pixels) else {
+            return;
+        };
+        if last_level0.as_deref() == Some(level0.as_slice()) {
+            *unchanged_polls += 1;
+        } else {
+            *unchanged_polls = 0;
+            *last_level0 = Some(level0.clone());
         }
     }
 
@@ -291,6 +327,16 @@ impl SettingsView {
                         if view.connected {
                             if let Some(shm) = &view.shm {
                                 let (_, webcam_thumbs, _, screen_thumbs) = shm.read_snapshot();
+                                Self::track_staleness(
+                                    &mut view.webcam_unchanged_polls,
+                                    &mut view.last_webcam_level0,
+                                    &webcam_thumbs,
+                                );
+                                Self::track_staleness(
+                                    &mut view.screen_unchanged_polls,
+                                    &mut view.last_screen_level0,
+                                    &screen_thumbs,
+                                );
                                 view.webcam_images =
                                     webcam_thumbs.iter().map(thumb_to_image).collect();
                                 view.screen_images =
@@ -412,27 +458,83 @@ fn thumbnail_cell(image: Option<&Arc<RenderImage>>, placeholder_bg: Hsla) -> imp
     }
 }
 
-/// A row of 5 [`thumbnail_cell`]s.
-fn thumbnail_row(images: &[Arc<RenderImage>], placeholder_bg: Hsla) -> AnyElement {
+/// The width of a full row of 5 [`thumbnail_cell`]s — applied as a
+/// `min_w` on a row (or on [`capture_rows`]'s combined placeholder) so
+/// switching to a narrower placeholder can never shrink it, which on this
+/// window — whose actual on-screen size tracks its content's own natural
+/// size more closely than its nominally-fixed `window_size()` would
+/// suggest — would otherwise shrink the whole window.
+fn row_min_width() -> Pixels {
+    THUMBNAIL_WIDTH * 5
+}
+
+/// Stands in for a row of [`thumbnail_cell`]s while that row looks stale —
+/// see `SettingsView::webcam_unchanged_polls`/`screen_unchanged_polls` — so
+/// a frozen frame (e.g. the lock screen, during a screen-share re-prompt)
+/// isn't shown as if it were current. `height` is the real row(s) it
+/// stands in for, so the message centers where those would be: one row's
+/// worth from [`thumbnail_row`], or both rows' combined height from
+/// [`capture_rows`] when neither has fresh data.
+fn stale_row_placeholder(height: Pixels) -> impl IntoElement {
     div()
+        .min_w(row_min_width())
+        .h(height)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_xs()
+        .text_color(rgb(0x888888))
+        .child("Waiting for a fresh capture…")
+}
+
+/// Consecutive unchanged polls (at `POLL_INTERVAL` each) before a row counts
+/// as stale — about 3 seconds. Long enough that sensor noise never trips a
+/// live webcam and a screen legitimately sitting still for a moment or two
+/// doesn't either, short enough to show up quickly during an actual stall.
+const STALE_AFTER_POLLS: u32 = 20;
+
+/// Either a row of 5 [`thumbnail_cell`]s, or — while `stale` —
+/// `stale_row_placeholder` in their place.
+fn thumbnail_row(images: &[Arc<RenderImage>], stale: bool, placeholder_bg: Hsla) -> AnyElement {
+    if stale {
+        return stale_row_placeholder(THUMBNAIL_HEIGHT).into_any_element();
+    }
+    div()
+        .min_w(row_min_width())
         .flex()
         .justify_between()
         .children((0..5).map(|i| thumbnail_cell(images.get(i), placeholder_bg)))
         .into_any_element()
 }
 
-/// The webcam and screen capture rows together.
+/// The gap between the webcam and screen rows — its own explicit value,
+/// not `#settings-scroll`'s generic `gap_4` between unrelated sections,
+/// so [`capture_rows`]'s combined-placeholder height has an exact number
+/// to add up to.
+const CAPTURE_ROWS_GAP: Pixels = px(8.0);
+
+/// The webcam and screen capture rows together: normally each is
+/// [`thumbnail_row`] on its own, but when *neither* has fresh data, two
+/// side-by-side "Waiting for a fresh capture…" messages would just say
+/// the same thing twice — so this collapses them into one, spanning both
+/// rows' combined height.
 fn capture_rows(
     webcam_images: &[Arc<RenderImage>],
+    webcam_stale: bool,
     screen_images: &[Arc<RenderImage>],
+    screen_stale: bool,
     placeholder_bg: Hsla,
 ) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .child(thumbnail_row(webcam_images, placeholder_bg))
-        .child(thumbnail_row(screen_images, placeholder_bg))
+    let wrapper = div().min_w(row_min_width()).flex().flex_col().gap(CAPTURE_ROWS_GAP);
+    if webcam_stale && screen_stale {
+        let combined_height: Pixels =
+            [THUMBNAIL_HEIGHT, THUMBNAIL_HEIGHT, CAPTURE_ROWS_GAP].into_iter().sum();
+        wrapper.child(stale_row_placeholder(combined_height))
+    } else {
+        wrapper
+            .child(thumbnail_row(webcam_images, webcam_stale, placeholder_bg))
+            .child(thumbnail_row(screen_images, screen_stale, placeholder_bg))
+    }
 }
 
 /// How far a key moves a slider's value: an arrow `step`, Page Up/Down ten
@@ -653,7 +755,9 @@ impl Render for SettingsView {
             )
             .child(capture_rows(
                 &self.webcam_images,
+                self.connected && self.webcam_unchanged_polls >= STALE_AFTER_POLLS,
                 &self.screen_images,
+                self.connected && self.screen_unchanged_polls >= STALE_AFTER_POLLS,
                 placeholder_bg,
             )),
             ),
