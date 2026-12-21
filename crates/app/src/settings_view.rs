@@ -1424,8 +1424,8 @@ fn picker_list_child_slot(rel_index: usize, dark_count: usize, light_count: usiz
 /// The picker's own colors — a fixed System-style (OS light/dark) palette,
 /// deliberately *not* drawn from `cx.theme()`: its job is choosing a theme
 /// for the rest of the app, so it neither restyles itself as choices scroll
-/// past nor reacts to the "App bg = titlebar" / "Switch thumb = Slider
-/// thumb" overrides that sit inside it.
+/// past nor reacts to the "Use titlebar background color" / "Theme Switches like
+/// Sliders" overrides that sit inside it.
 struct PickerPalette {
     bg: Hsla,
     fg: Hsla,
@@ -1678,7 +1678,7 @@ fn theme_picker_panel(
         .child(div().flex().gap_1().children((0..3).map(shortcut_cell)))
         .child(picker_switch(
             "use-titlebar-bg",
-            "App bg = titlebar",
+            "Use titlebar background color",
             use_titlebar_bg,
             detect_kde_titlebar_bg().is_some(),
             &p,
@@ -1691,7 +1691,7 @@ fn theme_picker_panel(
         ))
         .child(picker_switch(
             "match-switch-thumb-to-slider",
-            "Switch thumb = Slider thumb",
+            "Theme Switches like Sliders",
             match_switch_thumb_to_slider.get(),
             true,
             &p,
@@ -2147,7 +2147,7 @@ fn legend_tooltip(
 
 impl SettingsView {
     /// Background for the tab bar / status bar: KDE's titlebar color when
-    /// "App bg = titlebar" is on (and detectable), else `fallback`.
+    /// "Use titlebar background color" is on (and detectable), else `fallback`.
     fn chrome_bg(&self, fallback: Hsla, _cx: &App) -> Background {
         Background::from(self.chrome_color(fallback))
     }
@@ -2464,7 +2464,7 @@ impl Render for SettingsView {
             // Pulled from the active theme (not a hard-coded dark palette
             // ported from the old egui window) so picking a theme in the
             // picker actually reskins the app, not just the picker itself —
-            // or, with the (temporary) "App bg = titlebar" switch on,
+            // or, with the "Use titlebar background color" switch on,
             // from KDE's own titlebar color instead (see
             // `detect_kde_titlebar_bg`), falling back to the theme's
             // background if that switch is on but detection fails.
