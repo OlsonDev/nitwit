@@ -14,3 +14,5 @@ nitwit-common = { path = "../common" }
 gpui-kit = "1.0.0"
 ksni = "0.2"
 image = { version = "0.25", default-features = false }
+zbus = { workspace = true }
+futures = "0.3"

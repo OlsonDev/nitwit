@@ -156,6 +156,9 @@ pub struct SettingsView {
     screen_luma: Option<f64>,
     os_brightness_frac: Option<f64>,
     poll_ticks: u32,
+    /// Set while the PowerDevil signal listener is running; the sysfs poll
+    /// of the panel brightness is only a fallback for when it isn't.
+    brightness_listener_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -296,6 +299,7 @@ impl SettingsView {
             }
         }));
 
+        let (brightness_rx, listener_active) = spawn_brightness_listener();
         let mut view = Self {
             config,
             shm,
@@ -362,6 +366,7 @@ impl SettingsView {
             screen_luma: None,
             os_brightness_frac: read_backlight_frac(),
             poll_ticks: 0,
+            brightness_listener_active: listener_active,
             _subscriptions: subscriptions,
         };
         // Closing the window now actually exits the process, so a reconnect
@@ -382,6 +387,24 @@ impl SettingsView {
         view._subscriptions.push(cx.observe_keystrokes(move |_, event, window, cx| {
             cycle_theme_on_key(event, &scroll, &follows_system, &match_thumb, window, cx);
         }));
+        cx.spawn(async move |this, cx| {
+            use futures::StreamExt;
+            let mut rx = brightness_rx;
+            while let Some(frac) = rx.next().await {
+                if this
+                    .update(cx, |view, cx| {
+                        if view.os_brightness_frac != Some(frac) {
+                            view.os_brightness_frac = Some(frac);
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         Self::spawn_poll(cx);
         view
     }
@@ -442,9 +465,14 @@ impl SettingsView {
                             view.starting_until = None;
                             changed = true;
                         }
-                        let os = read_backlight_frac();
-                        changed |= os != view.os_brightness_frac;
-                        view.os_brightness_frac = os;
+                        if !view
+                            .brightness_listener_active
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            let os = read_backlight_frac();
+                            changed |= os != view.os_brightness_frac;
+                            view.os_brightness_frac = os;
+                        }
 
                         let (mut ambient, mut screen) = (None, None);
                         if view.connected {
@@ -1744,6 +1772,56 @@ fn restart_daemon() {
         Err(e) => eprintln!("nitwit-app: failed to start nitwit-daemon: {e}"),
     }
     RESTARTING.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Listens for PowerDevil's `brightnessChanged` D-Bus signal on a background
+/// thread, sending the new panel brightness as a 0..1 fraction. Sends the
+/// current value first. Returns the receiver and a flag that's set once the
+/// listener is up (so the caller can stop polling sysfs); if the bus or
+/// PowerDevil isn't there, the thread just exits and the flag stays false.
+fn spawn_brightness_listener() -> (
+    futures::channel::mpsc::UnboundedReceiver<f64>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::Ordering;
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = active.clone();
+    std::thread::spawn(move || {
+        let run = || -> zbus::Result<()> {
+            let conn = zbus::blocking::Connection::session()?;
+            let proxy = zbus::blocking::Proxy::new(
+                &conn,
+                "org.kde.Solid.PowerManagement",
+                "/org/kde/Solid/PowerManagement/Actions/BrightnessControl",
+                "org.kde.Solid.PowerManagement.Actions.BrightnessControl",
+            )?;
+            let max: i32 = proxy.call("brightnessMax", &())?;
+            if max <= 0 {
+                return Ok(());
+            }
+            let signals = proxy.receive_signal("brightnessChanged")?;
+            let current: i32 = proxy.call("brightness", &())?;
+            flag.store(true, Ordering::SeqCst);
+            let frac = |v: i32| (f64::from(v) / f64::from(max)).clamp(0.0, 1.0);
+            if tx.unbounded_send(frac(current)).is_err() {
+                return Ok(());
+            }
+            for msg in signals {
+                if let Ok(v) = msg.body().deserialize::<i32>() {
+                    if tx.unbounded_send(frac(v)).is_err() {
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        };
+        if let Err(e) = run() {
+            eprintln!("nitwit-app: brightness listener stopped: {e}");
+        }
+        flag.store(false, Ordering::SeqCst);
+    });
+    (rx, active)
 }
 
 /// Whether a `nitwit-daemon` process exists. There's no daemon-published

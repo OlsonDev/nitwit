@@ -4507,10 +4507,12 @@ name = "nitwit-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures",
  "gpui-kit",
  "image",
  "ksni",
  "nitwit-common",
+ "zbus 4.4.0",
 ]
 
 [[package]]
