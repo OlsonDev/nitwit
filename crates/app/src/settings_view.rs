@@ -1,7 +1,7 @@
 //! The settings window content — gpui-kit port of the old egui sliders.
 //!
-//! Visual-parity-first pass: Settings only (no Logs tab yet — that depends
-//! on structured daemon logging that doesn't exist yet and is deliberately
+//! A Settings/Logs tab bar (the Logs tab is a placeholder: it depends on
+//! structured daemon logging that doesn't exist yet and is deliberately
 //! deferred).
 
 use std::sync::Arc;
@@ -29,8 +29,11 @@ const POLL_INTERVAL: Duration = Duration::from_millis(150);
 /// doesn't auto-fit). The content area also scrolls (see `render`) as a
 /// safety net against this estimate being wrong, rather than something to
 /// rely on day to day.
+///
+/// The height adds [`TAB_BAR_HEIGHT`] on top of the 820px content estimate, so
+/// the tab bar doesn't eat into room that estimate already accounted for.
 pub fn window_size() -> Size<Pixels> {
-    size(px(680.0), px(820.0))
+    size(px(680.0), [px(820.0), TAB_BAR_HEIGHT].into_iter().sum())
 }
 
 fn connected_state_path() -> std::path::PathBuf {
@@ -102,6 +105,8 @@ pub struct SettingsView {
     /// Enter/Space activation like `Button` gets for free), so the wrapping
     /// div in `render` owns focus and reimplements Enter/Space toggling.
     enabled_focus: FocusHandle,
+
+    tab: Tab,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -271,6 +276,7 @@ impl SettingsView {
             battery_resume_focus: cx.focus_handle(),
             connect_focus: cx.focus_handle().tab_stop(true),
             enabled_focus: cx.focus_handle().tab_stop(true),
+            tab: Tab::Settings,
             _subscriptions: subscriptions,
         };
         // Closing the window now actually exits the process, so a reconnect
@@ -836,51 +842,60 @@ fn range_slider(
         ))
 }
 
-impl Render for SettingsView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let connect_label = if self.connected {
-            "Disconnect"
-        } else {
-            "Connect"
-        };
-        let shm_available = self.shm.is_some();
-        let connected = self.connected;
-        let placeholder_bg = thumbnail_placeholder_bg(cx.theme().mode.is_dark());
+/// Height of [`SettingsView::tab_bar`].
+const TAB_BAR_HEIGHT: Pixels = px(44.0);
 
-        // The outer div fills whatever the window's actual current size is
-        // (not the fixed `window_size()` constant) so the background always
-        // covers the whole window, including if it's resized larger than
-        // that constant — `is_resizable: false` is meant to prevent that in
-        // the first place, but this doesn't depend on that holding. The
-        // inner div scrolls, as a safety net against misjudging the
-        // content's actual height rather than something to rely on day to
-        // day — this window isn't meant to invite scrolling.
-        div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .child(
-        div()
-            .flex_1()
-            .min_h(px(0.))
-            .w_full()
-            .bg(Background::from(cx.theme().background))
-            .text_color(cx.theme().foreground)
-            .child(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Settings,
+    Logs,
+}
+
+impl SettingsView {
+    /// Settings | Logs.
+    fn tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab_button = |id: &'static str, label: &'static str, tab: Tab, cx: &mut Context<Self>| {
+            let active = self.tab == tab;
             div()
-            .id("settings-scroll")
+                .id(id)
+                .px_4()
+                .h_full()
+                .flex()
+                .items_center()
+                .text_sm()
+                .cursor_pointer()
+                .border_b_2()
+                .border_color(if active {
+                    cx.theme().primary
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .when(!active, |d| d.text_color(cx.theme().muted_foreground))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.tab = tab;
+                    cx.notify();
+                }))
+                .child(label)
+        };
+        let bar_bg = Background::from(cx.theme().tab_bar);
+        div()
+            .flex_shrink_0()
+            .w_full()
+            .h(TAB_BAR_HEIGHT)
             .flex()
-            .flex_col()
-            .size_full()
-            .gap_4()
-            .p_4()
-            .overflow_y_scroll()
+            .items_center()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .bg(bar_bg)
+            .child(tab_button("tab-settings", "Settings", Tab::Settings, cx))
+            .child(tab_button("tab-logs", "Logs", Tab::Logs, cx))
             .child(
                 div()
+                    .ml_auto()
+                    .pr_3()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .child(section_heading("Brightness"))
+                    .gap_2()
                     .child(
                         div()
                             .track_focus(&self.enabled_focus)
@@ -906,6 +921,54 @@ impl Render for SettingsView {
                                     })),
                             ),
                     ),
+            )
+    }
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let connect_label = if self.connected {
+            "Disconnect"
+        } else {
+            "Connect"
+        };
+        let shm_available = self.shm.is_some();
+        let connected = self.connected;
+        let placeholder_bg = thumbnail_placeholder_bg(cx.theme().mode.is_dark());
+
+        // The outer div fills whatever the window's actual current size is
+        // (not the fixed `window_size()` constant) so the background always
+        // covers the whole window, including if it's resized larger than
+        // that constant — `is_resizable: false` is meant to prevent that in
+        // the first place, but this doesn't depend on that holding. The tab bar keeps its own fixed height
+        // and the content between them scrolls, so a window shorter than
+        // `window_size()` scrolls the settings rather than clipping a bar.
+        // Per-row minimum sizes (`row_min_width`, `THUMBNAIL_HEIGHT`) keep
+        // sparse content — a stale row's one-line message — from shrinking
+        // the window itself.
+        div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .child(self.tab_bar(cx))
+        .child(
+        div()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .bg(Background::from(cx.theme().background))
+            .text_color(cx.theme().foreground)
+            .when(self.tab == Tab::Settings, |content| content.child(
+            div()
+            .id("settings-scroll")
+            .flex()
+            .flex_col()
+            .size_full()
+            .gap_4()
+            .p_4()
+            .overflow_y_scroll()
+            .child(
+                section_heading("Brightness"),
             )
             .child({
                 let v = self.brightness_range.read(cx).value();
@@ -999,8 +1062,18 @@ impl Render for SettingsView {
                 &self.screen_images,
                 self.connected && self.screen_unchanged_polls >= STALE_AFTER_POLLS,
                 placeholder_bg,
-            )),
-            ),
+            ))),
+            )
+            .when(self.tab == Tab::Logs, |content| {
+                content.child(
+                    div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child("TODO: Implement this."),
+                )
+            }),
         )
     }
 }
