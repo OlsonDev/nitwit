@@ -147,6 +147,9 @@ pub struct SettingsView {
 
     tab: Tab,
     daemon_running: bool,
+    /// Set when the Start button launches the daemon, until it shows up in
+    /// `/proc` (or this deadline passes).
+    starting_until: Option<std::time::Instant>,
     /// Latest ambient (webcam) / screen-content luma, 0–255 — only
     /// published by the daemon while "Captured brightness" is connected.
     ambient_luma: Option<f64>,
@@ -354,6 +357,7 @@ impl SettingsView {
             match_switch_thumb_to_slider,
             tab: Tab::Settings,
             daemon_running: daemon_is_running(),
+            starting_until: None,
             ambient_luma: None,
             screen_luma: None,
             os_brightness_frac: read_backlight_frac(),
@@ -431,6 +435,12 @@ impl SettingsView {
                             let running = daemon_is_running();
                             changed |= running != view.daemon_running;
                             view.daemon_running = running;
+                        }
+                        if view.starting_until.is_some_and(|t| {
+                            view.daemon_running || std::time::Instant::now() > t
+                        }) {
+                            view.starting_until = None;
+                            changed = true;
                         }
                         let os = read_backlight_frac();
                         changed |= os != view.os_brightness_frac;
@@ -1687,6 +1697,55 @@ enum Tab {
 /// `/proc` (about once a second).
 const DAEMON_CHECK_EVERY: u32 = 7;
 
+/// Stops every `nitwit-daemon` (continuing it first — a SIGSTOPped process
+/// never acts on SIGTERM), then starts exactly one fresh one. Blocks for up
+/// to a few seconds, so call it off the UI thread.
+fn restart_daemon() {
+    static RESTARTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    // A second click mid-restart would otherwise race the first into two daemons.
+    if RESTARTING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let signal = |sig: &str| {
+        let _ = std::process::Command::new("pkill")
+            .args([sig, "-x", "nitwit-daemon"])
+            .status();
+    };
+    let wait_gone = |timeout: Duration| {
+        let deadline = std::time::Instant::now() + timeout;
+        while daemon_is_running() {
+            if std::time::Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        true
+    };
+    if daemon_is_running() {
+        signal("-CONT");
+        signal("-TERM");
+        if !wait_gone(Duration::from_secs(3)) {
+            signal("-KILL");
+            wait_gone(Duration::from_secs(2));
+        }
+    }
+    match std::process::Command::new("nitwit-daemon")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        // Reap it when it eventually exits, rather than leaving a zombie.
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(e) => eprintln!("nitwit-app: failed to start nitwit-daemon: {e}"),
+    }
+    RESTARTING.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Whether a `nitwit-daemon` process exists. There's no daemon-published
 /// liveness signal, so this scans `/proc/*/comm`.
 fn daemon_is_running() -> bool {
@@ -2094,12 +2153,12 @@ impl SettingsView {
         // Fixed Tailwind-based status colors (not the theme's own, which
         // range from olive to blue to near-invisible depending on theme):
         // the 500 shades on dark bars, the deeper 600 shades on light ones.
-        let (ok, bad) = if relative_luminance(bar_color) < 0.3 {
-            (rgb(0x22c55e), rgb(0xef4444))
+        let (ok, warn, bad) = if relative_luminance(bar_color) < 0.3 {
+            (rgb(0x22c55e), rgb(0xf59e0b), rgb(0xef4444))
         } else {
-            (rgb(0x16a34a), rgb(0xdc2626))
+            (rgb(0x16a34a), rgb(0xd97706), rgb(0xdc2626))
         };
-        let (ok, bad): (Hsla, Hsla) = (ok.into(), bad.into());
+        let (ok, warn, bad): (Hsla, Hsla, Hsla) = (ok.into(), warn.into(), bad.into());
         let border = theme.border;
         let foreground = theme.foreground;
 
@@ -2109,9 +2168,20 @@ impl SettingsView {
         let fresh_data = self.connected
             && !self.webcam_images.is_empty()
             && self.webcam_unchanged_polls < STALE_AFTER_POLLS;
-        let running = self.daemon_running || fresh_data;
+        // Alive per `/proc` but connected with the webcam frozen on one
+        // frame: the process exists, it just isn't producing.
+        let frozen = !fresh_data
+            && self.daemon_running
+            && self.connected
+            && self.webcam_unchanged_polls >= STALE_AFTER_POLLS;
+        let running = (self.daemon_running || fresh_data) && !frozen;
+        let starting = !running && self.starting_until.is_some();
         let (status_color, status_text) = if running {
             (ok, "Running")
+        } else if frozen {
+            (warn, "Frozen")
+        } else if starting {
+            (accent, "Starting…")
         } else {
             (bad, "Not running")
         };
@@ -2121,22 +2191,50 @@ impl SettingsView {
             .flex()
             .items_center()
             .gap_2()
+            .child({
+                // Start when nothing's alive; Restart when something is
+                // (including frozen) — both go through `restart_daemon`,
+                // which never leaves more than one daemon running.
+                let alive = running || frozen;
+                let button = Button::new("daemon-action")
+                    .icon(if alive { IconName::RotateCw } else { IconName::Play })
+                    .small()
+                    .disabled(starting)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.starting_until =
+                            Some(std::time::Instant::now() + Duration::from_secs(10));
+                        std::thread::spawn(restart_daemon);
+                        cx.notify();
+                    }));
+                if alive { button.ghost() } else { button.primary() }
+            })
             .child(div().size_2().rounded_full().bg(status_color))
             .child(div().text_xs().child(status_text))
             .tooltip(legend_tooltip(
                 Some(
                     if running {
                         "Daemon running"
+                    } else if frozen {
+                        "Daemon running, but its captured data has stopped changing"
                     } else {
                         "Daemon not running — settings won't take effect"
                     }
                     .into(),
                 ),
-                vec![],
+                vec![LegendRow::Item(
+                    Lead::Icon(if running || frozen { IconName::RotateCw } else { IconName::Play }, muted),
+                    None,
+                    if running || frozen {
+                        "Restart the daemon"
+                    } else {
+                        "Start the daemon"
+                    }
+                    .into(),
+                )],
             ));
 
         // Data zones: only when the daemon is publishing real numbers.
-        let data = self.ambient_luma.zip(self.screen_luma);
+        let data = self.ambient_luma.zip(self.screen_luma).filter(|_| !frozen);
         let (center, right) = match data {
             None => (None, None),
             Some((ambient, screen)) => {
