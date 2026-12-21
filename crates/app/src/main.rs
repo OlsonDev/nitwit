@@ -189,7 +189,7 @@ fn main() {
     });
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             // TEMPORARY — see the doc comment on `load_bundled_themes` itself.

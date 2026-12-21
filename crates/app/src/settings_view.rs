@@ -5,6 +5,9 @@
 //! deferred).
 //!
 //! The theme picker opens in a sheet from a button beside the Enabled switch.
+//!
+//! A status bar along the bottom, on every tab, shows the daemon's state and
+//! live brightness figures.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -17,15 +20,16 @@ use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme, Theme, ThemeColor, ThemeConfig, ThemeMode, ThemeRegistry, WindowExt,
+    ActiveTheme, Icon, Sizable, Theme, ThemeColor, ThemeConfig, ThemeMode, ThemeRegistry, WindowExt,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use gpui_kit::base::{Disableable, SliderIndicator, SliderThumb, SliderTrack};
 
 use nitwit_common::captured_brightness_shm::CapturedBrightnessShm;
-use nitwit_common::{Config, GrayThumb};
+use nitwit_common::{target_fraction, Config, GrayThumb};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
 
@@ -37,10 +41,11 @@ const POLL_INTERVAL: Duration = Duration::from_millis(150);
 /// safety net against this estimate being wrong, rather than something to
 /// rely on day to day.
 ///
-/// The height adds [`TAB_BAR_HEIGHT`] on top of the 820px content estimate, so
-/// the tab bar doesn't eat into room that estimate already accounted for.
+/// The height adds [`TAB_BAR_HEIGHT`] and [`STATUS_BAR_HEIGHT`] on top of the
+/// 820px content estimate, so the two bars don't eat into room that estimate
+/// already accounted for; the width leaves room for the status bar's cells.
 pub fn window_size() -> Size<Pixels> {
-    size(px(680.0), [px(820.0), TAB_BAR_HEIGHT].into_iter().sum())
+    size(px(700.0), [px(820.0), TAB_BAR_HEIGHT, STATUS_BAR_HEIGHT].into_iter().sum())
 }
 
 fn connected_state_path() -> std::path::PathBuf {
@@ -141,6 +146,13 @@ pub struct SettingsView {
     match_switch_thumb_to_slider: Rc<Cell<bool>>,
 
     tab: Tab,
+    daemon_running: bool,
+    /// Latest ambient (webcam) / screen-content luma, 0–255 — only
+    /// published by the daemon while "Captured brightness" is connected.
+    ambient_luma: Option<f64>,
+    screen_luma: Option<f64>,
+    os_brightness_frac: Option<f64>,
+    poll_ticks: u32,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -341,6 +353,11 @@ impl SettingsView {
             use_titlebar_bg: false,
             match_switch_thumb_to_slider,
             tab: Tab::Settings,
+            daemon_running: daemon_is_running(),
+            ambient_luma: None,
+            screen_luma: None,
+            os_brightness_frac: read_backlight_frac(),
+            poll_ticks: 0,
             _subscriptions: subscriptions,
         };
         // Closing the window now actually exits the process, so a reconnect
@@ -408,9 +425,24 @@ impl SettingsView {
                 cx.background_executor().timer(POLL_INTERVAL).await;
                 let alive = this
                     .update(cx, |view, cx| {
+                        let mut changed = false;
+                        view.poll_ticks = view.poll_ticks.wrapping_add(1);
+                        if view.poll_ticks % DAEMON_CHECK_EVERY == 0 {
+                            let running = daemon_is_running();
+                            changed |= running != view.daemon_running;
+                            view.daemon_running = running;
+                        }
+                        let os = read_backlight_frac();
+                        changed |= os != view.os_brightness_frac;
+                        view.os_brightness_frac = os;
+
+                        let (mut ambient, mut screen) = (None, None);
                         if view.connected {
                             if let Some(shm) = &view.shm {
-                                let (_, webcam_thumbs, _, screen_thumbs) = shm.read_snapshot();
+                                let (webcam_luma, webcam_thumbs, screen_luma, screen_thumbs) =
+                                    shm.read_snapshot();
+                                ambient = Some(webcam_luma);
+                                screen = Some(screen_luma);
                                 Self::track_staleness(
                                     &mut view.webcam_unchanged_polls,
                                     &mut view.last_webcam_level0,
@@ -426,6 +458,12 @@ impl SettingsView {
                                 view.screen_images =
                                     screen_thumbs.iter().map(thumb_to_image).collect();
                             }
+                            changed = true;
+                        }
+                        changed |= ambient != view.ambient_luma || screen != view.screen_luma;
+                        view.ambient_luma = ambient;
+                        view.screen_luma = screen;
+                        if changed {
                             cx.notify();
                         }
                     })
@@ -1630,6 +1668,12 @@ fn theme_picker_panel(
         )
 }
 
+/// How close (as a 0..1 fraction, i.e. 1.5 percentage points) the panel's
+/// brightness must be to the target for the target to read as "reached".
+const TARGET_SETTLED_TOLERANCE: f64 = 0.015;
+
+/// Height of [`SettingsView::status_bar`].
+const STATUS_BAR_HEIGHT: Pixels = px(36.0);
 /// Height of [`SettingsView::tab_bar`].
 const TAB_BAR_HEIGHT: Pixels = px(44.0);
 
@@ -1637,6 +1681,302 @@ const TAB_BAR_HEIGHT: Pixels = px(44.0);
 enum Tab {
     Settings,
     Logs,
+}
+
+/// How many `POLL_INTERVAL`s between "is the daemon process alive" scans of
+/// `/proc` (about once a second).
+const DAEMON_CHECK_EVERY: u32 = 7;
+
+/// Whether a `nitwit-daemon` process exists. There's no daemon-published
+/// liveness signal, so this scans `/proc/*/comm`.
+fn daemon_is_running() -> bool {
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    dir.flatten().any(|entry| {
+        entry.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit())
+            && std::fs::read_to_string(entry.path().join("comm"))
+                .is_ok_and(|comm| comm.trim() == "nitwit-daemon")
+    })
+}
+
+/// The panel's current brightness as a 0..1 fraction, from the first
+/// `/sys/class/backlight/*` device (alphabetically — `intel_backlight`
+/// sorts ahead of `nvidia_0` on this machine's hybrid-graphics laptop).
+fn read_backlight_frac() -> Option<f64> {
+    let mut dirs: Vec<_> = std::fs::read_dir("/sys/class/backlight").ok()?.flatten().collect();
+    dirs.sort_by_key(|d| d.file_name());
+    let dir = dirs.first()?.path();
+    let read = |name: &str| -> Option<f64> {
+        std::fs::read_to_string(dir.join(name)).ok()?.trim().parse().ok()
+    };
+    let max = read("max_brightness")?;
+    if max <= 0.0 {
+        return None;
+    }
+    Some((read("brightness")? / max).clamp(0.0, 1.0))
+}
+
+/// A status-bar cell's glyph: an icon, a solid swatch, or a swatch split
+/// along its top-left → bottom-right diagonal (before-bias color in the
+/// top-left half, after-bias color in the bottom-right).
+#[derive(Clone, Copy)]
+enum Lead {
+    Icon(IconName, Hsla),
+    Swatch(Hsla),
+    Split(Hsla, Hsla),
+}
+
+/// WCAG relative luminance of a color.
+fn relative_luminance(color: Hsla) -> f32 {
+    let c: Rgba = color.into();
+    let lin = |v: f32| if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+}
+
+/// WCAG contrast ratio between two colors (1 = identical).
+fn contrast_ratio(a: Hsla, b: Hsla) -> f32 {
+    let (la, lb) = (relative_luminance(a), relative_luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// Below this contrast against its background, a swatch gets a hairline
+/// outline so it still reads as "a square is here".
+const SWATCH_MIN_CONTRAST: f32 = 1.6;
+
+impl Lead {
+    /// `bg` is whatever the glyph sits on, so a swatch that would nearly
+    /// vanish into it (black on a black bar, white on a white one) gets a
+    /// faint outline — and one with plenty of contrast gets none.
+    fn element(self, bg: Hsla) -> AnyElement {
+        let blends_in = |c: Hsla| contrast_ratio(c, bg) < SWATCH_MIN_CONTRAST;
+        let outline = hsla(0.0, 0.0, 0.5, 0.5);
+        match self {
+            Lead::Icon(icon, color) => Icon::new(icon).small().text_color(color).into_any_element(),
+            Lead::Swatch(color) => div()
+                .size_4()
+                .flex_shrink_0()
+                .bg(color)
+                .when(blends_in(color), |d| d.border_1().border_color(outline))
+                .into_any_element(),
+            // The outline goes only along the pole half's two outer edges
+            // (and only if that pole blends in); the grey half and the
+            // diagonal stay clean, so the swatch doesn't look heavier on
+            // one side.
+            Lead::Split(first, second) => {
+                let outline_first = blends_in(first);
+                let outline_second = blends_in(second);
+                div()
+                    .size_4()
+                    .flex_shrink_0()
+                    .bg(second)
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                let mut tri = PathBuilder::fill();
+                                tri.move_to(bounds.origin);
+                                tri.line_to(bounds.top_right());
+                                tri.line_to(bounds.bottom_left());
+                                tri.close();
+                                if let Ok(path) = tri.build() {
+                                    window.paint_path(path, first);
+                                }
+                                let edge = |window: &mut Window,
+                                            pts: [Point<Pixels>; 3],
+                                            color: Hsla| {
+                                    let mut line = PathBuilder::stroke(px(1.0));
+                                    line.move_to(pts[0]);
+                                    line.line_to(pts[1]);
+                                    line.line_to(pts[2]);
+                                    if let Ok(path) = line.build() {
+                                        window.paint_path(path, color);
+                                    }
+                                };
+                                let inset = px(0.5);
+                                let o = bounds.origin + point(inset, inset);
+                                if outline_first {
+                                    // top edge + left edge
+                                    edge(
+                                        window,
+                                        [
+                                            point(bounds.right(), o.y),
+                                            o,
+                                            point(o.x, bounds.bottom()),
+                                        ],
+                                        outline,
+                                    );
+                                }
+                                if outline_second {
+                                    // right edge + bottom edge
+                                    let r = bounds.right() - inset;
+                                    let b = bounds.bottom() - inset;
+                                    edge(
+                                        window,
+                                        [point(r, bounds.origin.y), point(r, b), point(bounds.origin.x, b)],
+                                        outline,
+                                    );
+                                }
+                            },
+                        )
+                        .size_full(),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+}
+
+/// A status-bar cell: the value text (right-aligned) followed by its
+/// glyph/swatch, in the glyph's color so the pair reads as one unit.
+/// `widest` is the longest text this cell can ever show; it's laid out
+/// invisibly to size the cell from the real font's metrics, with the actual
+/// text right-aligned over it, so cells never reflow as values change.
+fn status_cell(
+    text: String,
+    widest: &'static str,
+    lead: Lead,
+    text_color: Hsla,
+    bg: Hsla,
+) -> impl IntoElement {
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(
+            div()
+                .relative()
+                .text_xs()
+                .text_color(text_color)
+                .child(div().invisible().child(widest))
+                .child(div().absolute().top_0().right_0().child(text)),
+        )
+        .child(lead.element(bg))
+}
+
+fn percent_cell(frac: f64, lead: Lead, text_color: Hsla, bg: Hsla) -> impl IntoElement {
+    status_cell(format!("{}%", pct(frac)), "000%", lead, text_color, bg)
+}
+
+fn pct(frac: f64) -> i32 {
+    (frac * 100.0).round() as i32
+}
+
+/// "73–90%" for a before/after-bias pair, or just "90%" when they round to
+/// the same whole percent.
+fn range_text(before: f64, after: f64) -> String {
+    let (b, a) = (pct(before), pct(after));
+    if b == a {
+        format!("{a}%")
+    } else {
+        format!("{b}–{a}%")
+    }
+}
+
+/// The sun glyph for a panel brightness fraction: dim (≤50%), medium (≤80%), full.
+fn brightness_icon(frac: f64) -> IconName {
+    if frac <= 0.5 {
+        IconName::SunDim
+    } else if frac <= 0.8 {
+        IconName::SunMedium
+    } else {
+        IconName::Sun
+    }
+}
+
+/// One line of a status-bar hover legend.
+#[derive(Clone)]
+enum LegendRow {
+    /// A bolder line, optionally with its own glyph.
+    Heading(Option<Lead>, SharedString),
+    /// Row: glyph, optional right-aligned value, label. Indented only when
+    /// it has a value (i.e. sits under a heading).
+    Item(Lead, Option<String>, SharedString),
+    /// Table row: glyph, label, dim left-aligned range. All the `Metric`
+    /// rows of a legend share one grid so their columns line up.
+    Metric(Lead, SharedString, SharedString),
+}
+
+/// A hover legend: an optional heading line, then the given rows.
+fn legend_tooltip(
+    heading: Option<SharedString>,
+    rows: Vec<LegendRow>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    move |window, cx| {
+        let heading = heading.clone();
+        let rows = rows.clone();
+        Tooltip::element(move |_, cx| {
+            let dim = cx.theme().muted_foreground;
+            let bg = cx.theme().popover;
+            let mut container = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(heading.clone().map(|h| div().text_xs().child(h)));
+            // The Metric rows are three side-by-side columns of fixed-height
+            // cells (a CSS-grid version collapsed to nothing inside a
+            // tooltip, which has no definite width to divide up).
+            let cell = || div().h_5().flex().items_center();
+            let (mut icons, mut labels, mut ranges) = (
+                div().flex().flex_col().gap_1(),
+                div().flex().flex_col().gap_1(),
+                div().flex().flex_col().gap_1(),
+            );
+            let mut has_grid = false;
+            for row in rows.iter() {
+                match row {
+                    LegendRow::Heading(lead, text) => {
+                        container = container.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .children(lead.map(|l| l.element(bg)))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(text.clone()),
+                                ),
+                        );
+                    }
+                    LegendRow::Item(lead, value, label) => {
+                        container = container.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .when(value.is_some(), |d| d.ml_4())
+                                .child(lead.element(bg))
+                                .children(value.clone().map(|v| {
+                                    div()
+                                        .relative()
+                                        .text_xs()
+                                        .child(div().invisible().child("000%"))
+                                        .child(div().absolute().top_0().right_0().child(v))
+                                }))
+                                .child(div().text_xs().child(label.clone())),
+                        );
+                    }
+                    LegendRow::Metric(lead, label, range) => {
+                        has_grid = true;
+                        icons = icons.child(cell().child(lead.element(bg)));
+                        labels = labels.child(cell().text_xs().whitespace_nowrap().child(label.clone()));
+                        ranges = ranges
+                            .child(cell().text_xs().whitespace_nowrap().text_color(dim).child(range.clone()));
+                    }
+                }
+            }
+            if has_grid {
+                container = container.child(
+                    div().flex().gap_x_2().child(icons).child(labels).child(ranges),
+                );
+            }
+            container
+        })
+        .build(window, cx)
+    }
 }
 
 impl SettingsView {
@@ -1737,6 +2077,152 @@ impl SettingsView {
                     ),
             )
     }
+
+    /// The persistent bottom bar, on every tab. Left: daemon state and its
+    /// start/restart button. Center: the brightness range the current
+    /// ambient light allows for all-black / all-white screen content, before
+    /// and after the bias. Right: ambient, screen luma, the panel's current
+    /// brightness, and the target. Icons only; hovering a zone explains it.
+    /// Center and right only exist while the daemon is publishing data
+    /// (Captured brightness connected) — otherwise there's nothing real to
+    /// show, and the thumbnails and daemon state already say why.
+    fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, accent) = (theme.muted_foreground, theme.primary);
+        let bar_bg = self.chrome_bg(theme.muted, cx);
+        let bar_color = self.chrome_color(theme.muted);
+        // Fixed Tailwind-based status colors (not the theme's own, which
+        // range from olive to blue to near-invisible depending on theme):
+        // the 500 shades on dark bars, the deeper 600 shades on light ones.
+        let (ok, bad) = if relative_luminance(bar_color) < 0.3 {
+            (rgb(0x22c55e), rgb(0xef4444))
+        } else {
+            (rgb(0x16a34a), rgb(0xdc2626))
+        };
+        let (ok, bad): (Hsla, Hsla) = (ok.into(), bad.into());
+        let border = theme.border;
+        let foreground = theme.foreground;
+
+        // Live data from the daemon doubles as proof it's alive: a webcam
+        // that's still changing means the daemon is running, even if the
+        // `/proc` scan hasn't caught up.
+        let fresh_data = self.connected
+            && !self.webcam_images.is_empty()
+            && self.webcam_unchanged_polls < STALE_AFTER_POLLS;
+        let running = self.daemon_running || fresh_data;
+        let (status_color, status_text) = if running {
+            (ok, "Running")
+        } else {
+            (bad, "Not running")
+        };
+
+        let left = div()
+            .id("status-left")
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().size_2().rounded_full().bg(status_color))
+            .child(div().text_xs().child(status_text))
+            .tooltip(legend_tooltip(
+                Some(
+                    if running {
+                        "Daemon running"
+                    } else {
+                        "Daemon not running — settings won't take effect"
+                    }
+                    .into(),
+                ),
+                vec![],
+            ));
+
+        // Data zones: only when the daemon is publishing real numbers.
+        let data = self.ambient_luma.zip(self.screen_luma);
+        let (center, right) = match data {
+            None => (None, None),
+            Some((ambient, screen)) => {
+                // Same formula the daemon uses, with content pinned at
+                // black (0) / white (255), and bias neutral (1.0) vs. the
+                // configured one.
+                let at = |content: f64, bias: f64| {
+                    let cfg = Config { bias, ..self.config.clone() };
+                    target_fraction(ambient, content, &cfg)
+                };
+                let bias = self.config.bias;
+                let (black_before, black_after) = (at(0.0, 1.0), at(0.0, bias));
+                let (white_before, white_after) = (at(255.0, 1.0), at(255.0, bias));
+                // Next to its full-contrast pole, one middle grey reads clearly for both.
+                let mid_grey = hsla(0.0, 0.0, 0.5, 1.0);
+                let min_lead = Lead::Split(black(), mid_grey);
+                let max_lead = Lead::Split(white(), mid_grey);
+                let center = div()
+                    .id("status-center")
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(status_cell(range_text(black_before, black_after), "000–000%", min_lead, foreground, bar_color))
+                    .child(status_cell(range_text(white_before, white_after), "000–000%", max_lead, foreground, bar_color))
+                    .tooltip(legend_tooltip(
+                        None,
+                        vec![
+                            LegendRow::Heading(Some(min_lead), "Minimum brightness (all-black content)".into()),
+                            LegendRow::Item(Lead::Swatch(black()), Some(format!("{}%", pct(black_before))), "Before bias".into()),
+                            LegendRow::Item(Lead::Swatch(mid_grey), Some(format!("{}%", pct(black_after))), "After bias".into()),
+                            LegendRow::Heading(Some(max_lead), "Maximum brightness (all-white content)".into()),
+                            LegendRow::Item(Lead::Swatch(white()), Some(format!("{}%", pct(white_before))), "Before bias".into()),
+                            LegendRow::Item(Lead::Swatch(mid_grey), Some(format!("{}%", pct(white_after))), "After bias".into()),
+                        ],
+                    ));
+                let target = target_fraction(ambient, screen, &self.config);
+                // The target is the accent color while the panel is still
+                // heading toward it, and plain foreground (like the current
+                // brightness beside it) once it's within
+                // `TARGET_SETTLED_TOLERANCE` — the daemon's smoothing
+                // takes a long time to close the last sliver.
+                let target_color = match self.os_brightness_frac {
+                    Some(os) if (os - target).abs() <= TARGET_SETTLED_TOLERANCE => foreground,
+                    _ => accent,
+                };
+                let mut right = div()
+                    .id("status-right")
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(status_cell(format!("{ambient:.0}"), "000", Lead::Icon(IconName::Webcam, muted), muted, bar_color))
+                    .child(status_cell(format!("{screen:.0}"), "000", Lead::Icon(IconName::Monitor, muted), muted, bar_color));
+                if let Some(os) = self.os_brightness_frac {
+                    right = right.child(percent_cell(os, Lead::Icon(brightness_icon(os), foreground), foreground, bar_color));
+                }
+                let right = right
+                    .child(percent_cell(target, Lead::Icon(IconName::Target, target_color), target_color, bar_color))
+                    .tooltip(legend_tooltip(
+                        None,
+                        vec![
+                            LegendRow::Metric(Lead::Icon(IconName::Webcam, muted), "Ambient light from webcam".into(), "0–255".into()),
+                            LegendRow::Metric(Lead::Icon(IconName::Monitor, muted), "Screen content luma".into(), "0–255".into()),
+                            LegendRow::Metric(Lead::Icon(brightness_icon(self.os_brightness_frac.unwrap_or(1.0)), foreground), "Current screen brightness".into(), "0–100%".into()),
+                            LegendRow::Metric(Lead::Icon(IconName::Target, target_color), "Target screen brightness".into(), "0–100%".into()),
+                        ],
+                    ));
+                (Some(center), Some(right))
+            }
+        };
+
+        div()
+            .id("status-bar")
+            .flex_shrink_0()
+            .w_full()
+            .h(STATUS_BAR_HEIGHT)
+            .flex()
+            .items_center()
+            .px_3()
+            .border_t_1()
+            .border_color(border)
+            .bg(bar_bg)
+            .text_color(foreground)
+            .child(div().flex_1().flex().justify_start().child(left))
+            .children(center)
+            .child(div().flex_1().flex().justify_end().children(right))
+    }
 }
 
 impl Render for SettingsView {
@@ -1754,7 +2240,7 @@ impl Render for SettingsView {
         // (not the fixed `window_size()` constant) so the background always
         // covers the whole window, including if it's resized larger than
         // that constant — `is_resizable: false` is meant to prevent that in
-        // the first place, but this doesn't depend on that holding. The tab bar keeps its own fixed height
+        // the first place, but this doesn't depend on that holding. The tab bar and status bar keep their own fixed heights
         // and the content between them scrolls, so a window shorter than
         // `window_size()` scrolls the settings rather than clipping a bar.
         // Per-row minimum sizes (`row_min_width`, `THUMBNAIL_HEIGHT`) keep
@@ -1902,6 +2388,7 @@ impl Render for SettingsView {
                 )
             }),
         )
+        .child(self.status_bar(cx))
     }
 }
 
