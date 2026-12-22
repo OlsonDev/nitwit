@@ -178,9 +178,11 @@ battery.
   imported straight into Vulkan as a `VkImage` (`VK_EXT_external_memory_dma_buf`
   with `VK_EXT_image_drm_format_modifier`, so the compositor's tiling and
   modifier are honored).
-- The Vulkan device is the Intel iGPU's, because on a hybrid laptop that is
-  the GPU that composited the frame; importing it into the RTX 4090 would force
-  a cross-device copy.
+- The Vulkan device is any GPU that supports dmabuf import and DRM format
+  modifiers, preferring an integrated one. A frame has to be imported on the
+  GPU that rendered it, which on a hybrid laptop is the iGPU (the compositor
+  runs there); importing it into the RTX 4090 would force a cross-device
+  copy. `NITWIT_VULKAN_DEVICE` picks a device by name instead.
 - The average is a **mip chain**, not a custom reduction shader:
   `vkCmdBlitImage` halves the image level by level, using the hardware's
   texture filtering, until a 1×1 texel remains, and that texel *is* the mean
@@ -285,4 +287,13 @@ the same format and location KDE apps normally use.
 
 ## Status
 
-Early design/prototyping. Not yet feature-complete.
+Working, and in daily use on the author's laptop: the daemon dims the screen
+from the webcam and the screen's content, and the app configures it, graphs
+and logs what it did, and shows it live.
+
+It is built for one setup and has not been packaged or tried elsewhere. It
+expects KDE Plasma on Wayland (PowerDevil for brightness, the ScreenCast
+portal and PipeWire for the screen), a webcam that offers raw `YUYV` (nearly every UVC
+webcam does), and a Vulkan GPU with dmabuf import; the AVX2 webcam kernel
+falls back to a scalar loop on CPUs without it. Only the Intel-plus-NVIDIA
+laptop it was written on has been tested.

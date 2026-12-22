@@ -225,7 +225,7 @@ impl GpuContext {
         let instance_create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
         let instance = unsafe { entry.create_instance(&instance_create_info, None)? };
 
-        let physical_device = unsafe { find_intel_physical_device(&instance)? };
+        let physical_device = unsafe { find_physical_device(&instance)? };
         let memory_properties =
             unsafe { instance.get_physical_device_memory_properties(physical_device) };
 
@@ -280,16 +280,54 @@ impl GpuContext {
     }
 }
 
-unsafe fn find_intel_physical_device(instance: &ash::Instance) -> Result<vk::PhysicalDevice> {
-    let devices = unsafe { instance.enumerate_physical_devices()? };
-    for pd in devices {
+/// Picks the Vulkan device that imports the compositor's dmabuf frames: any
+/// GPU with the dmabuf and DRM-modifier extensions. A frame can only be
+/// imported on the GPU that rendered it, which on a hybrid laptop is the
+/// integrated one (the compositor runs there), so integrated GPUs come first,
+/// then discrete, then anything else. `NITWIT_VULKAN_DEVICE` overrides the
+/// choice with a case-insensitive part of a device's name.
+unsafe fn find_physical_device(instance: &ash::Instance) -> Result<vk::PhysicalDevice> {
+    let wanted = [
+        vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME,
+        vk::EXT_IMAGE_DRM_FORMAT_MODIFIER_NAME,
+        vk::KHR_EXTERNAL_MEMORY_FD_NAME,
+    ];
+    let override_name = std::env::var("NITWIT_VULKAN_DEVICE").ok().map(|n| n.to_lowercase());
+    let mut best: Option<(u8, vk::PhysicalDevice, String)> = None;
+    for pd in unsafe { instance.enumerate_physical_devices()? } {
         let props = unsafe { instance.get_physical_device_properties(pd) };
-        let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }.to_string_lossy();
-        if name.contains("Intel") {
-            return Ok(pd);
+        let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }.to_string_lossy().into_owned();
+        let extensions = unsafe { instance.enumerate_device_extension_properties(pd)? };
+        let supported = wanted.iter().all(|w| {
+            extensions
+                .iter()
+                .any(|e| unsafe { CStr::from_ptr(e.extension_name.as_ptr()) } == *w)
+        });
+        if !supported {
+            continue;
+        }
+        let rank = match &override_name {
+            Some(wanted_name) if name.to_lowercase().contains(wanted_name) => 0,
+            Some(_) => 9,
+            None => match props.device_type {
+                vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
+                vk::PhysicalDeviceType::DISCRETE_GPU => 2,
+                _ => 3,
+            },
+        };
+        if best.as_ref().is_none_or(|(r, _, _)| rank < *r) {
+            best = Some((rank, pd, name));
         }
     }
-    anyhow::bail!("no Intel GPU found among Vulkan physical devices")
+    match best {
+        Some((_, pd, name)) => {
+            eprintln!("nitwit-daemon: capture GPU: {name}");
+            Ok(pd)
+        }
+        None => anyhow::bail!(
+            "no Vulkan device supports dmabuf import (VK_EXT_external_memory_dma_buf and VK_EXT_image_drm_format_modifier)"
+        ),
+    }
 }
 
 /// One mip-chain stage copied out at a small, fixed size for captured-brightness display.
