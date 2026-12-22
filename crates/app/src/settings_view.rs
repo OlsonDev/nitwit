@@ -2169,6 +2169,14 @@ enum BarPart {
 }
 
 impl BarPart {
+    /// Whether the part belongs to the center zone (else the right one).
+    fn in_center(self) -> bool {
+        matches!(
+            self,
+            BarPart::MaxBefore | BarPart::MaxAfter | BarPart::MaxSwatch | BarPart::MinBefore | BarPart::MinAfter | BarPart::MinSwatch
+        )
+    }
+
     /// The History graph line a number stands for.
     fn series(self) -> Option<Series> {
         Some(match self {
@@ -2221,6 +2229,12 @@ struct BarTipView {
 
 impl Render for BarTipView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The pointer is over the zone's tooltip but not over any part of it
+        // (it just left, and gpui hides a tooltip a frame late): draw nothing
+        // rather than a tooltip with no row marked.
+        if self.tip.hover.get().is_none() {
+            return div().into_any_element();
+        }
         let theme = cx.theme();
         let (bg, fg, border, radius, font) =
             (theme.popover, theme.popover_foreground, theme.border, theme.radius, theme.font_family.clone());
@@ -2253,6 +2267,7 @@ impl Render for BarTipView {
                 .text_sm()
                 .child(self.tip.content(cx)),
         )
+        .into_any_element()
     }
 }
 
@@ -2858,8 +2873,10 @@ impl SettingsView {
                         }
                     }))
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                        // Leaving a zone forgets which part was under the pointer.
-                        if !*hovered && this.bar_hover.get().is_some() {
+                        // Leaving a zone forgets which part was under the pointer,
+                        // unless the pointer already moved on to a part of the
+                        // other zone (their hover events arrive in either order).
+                        if !*hovered && this.bar_hover.get().is_some_and(|part| part.in_center() == true) {
                             this.bar_hover.set(None);
                             cx.notify();
                         }
@@ -2923,8 +2940,10 @@ impl SettingsView {
                         }
                     }))
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                        // Leaving a zone forgets which part was under the pointer.
-                        if !*hovered && this.bar_hover.get().is_some() {
+                        // Leaving a zone forgets which part was under the pointer,
+                        // unless the pointer already moved on to a part of the
+                        // other zone (their hover events arrive in either order).
+                        if !*hovered && this.bar_hover.get().is_some_and(|part| part.in_center() == false) {
                             this.bar_hover.set(None);
                             cx.notify();
                         }
