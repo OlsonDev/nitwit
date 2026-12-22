@@ -284,7 +284,7 @@ impl WebcamDrain {
                     match stream.next() {
                         Ok((buf, _meta)) => ambient.publish(buf),
                         Err(e) => {
-                            eprintln!("nitwit: webcam drain thread stopping: {e:#}");
+                            nitwit_common::log::error("webcam", format!("drain thread stopping: {e:#}"));
                             break;
                         }
                     }

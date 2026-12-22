@@ -24,8 +24,9 @@ pub fn spawn(capture: Arc<LiveScreenCapture>, ambient: Arc<AmbientFeed>) {
             let shm = match CapturedBrightnessShm::open() {
                 Ok(shm) => shm,
                 Err(e) => {
-                    eprintln!(
-                        "nitwit: captured-brightness shared memory unavailable, app window won't see live data: {e:#}"
+                    nitwit_common::log::error(
+                        "app link",
+                        format!("shared memory unavailable, app window won't see live data: {e:#}"),
                     );
                     return;
                 }

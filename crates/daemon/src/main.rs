@@ -2,15 +2,49 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
+use nitwit_common::log::{self, EventData};
 use nitwit_common::{target_fraction, Config};
 use nitwit_daemon::capture::LiveScreenCapture;
 use nitwit_daemon::power::{Power, PowerDevil};
 use nitwit_daemon::webcam;
 
+/// Flushes the log and exits cleanly on SIGTERM/SIGINT, so a restart from the
+/// app window (or a logout) doesn't lose the last minute of brightness
+/// readings. The signals are blocked in every thread, then waited on here;
+/// this must run before any other thread is spawned so they all inherit the
+/// mask.
+fn exit_cleanly_on_signals() {
+    // SAFETY: plain libc signal-mask calls on a locally owned `sigset_t`.
+    let set = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
+    };
+    let spawned = std::thread::Builder::new()
+        .name("nitwit-signals".into())
+        .spawn(move || {
+            let mut sig = 0;
+            // SAFETY: `set` is valid and the signals in it are blocked.
+            unsafe { libc::sigwait(&set, &mut sig) };
+            log::info(EventData::DaemonStopping);
+            log::flush();
+            std::process::exit(0);
+        });
+    if let Err(e) = spawned {
+        eprintln!("nitwit: couldn't install the shutdown handler: {e}");
+    }
+}
+
 fn main() -> Result<()> {
+    exit_cleanly_on_signals();
+    if let Err(e) = log::init() {
+        eprintln!("nitwit: logging to disk is unavailable: {e:#}");
+    }
     let power_devil = PowerDevil::connect()?;
     let power = Power::connect()?;
-    eprintln!("nitwit: starting live screen capture — pick a screen and confirm if prompted");
     let capture = Arc::new(LiveScreenCapture::start()?);
     let ambient = Arc::new(webcam::AmbientFeed::new());
     nitwit_daemon::captured_brightness_publish::spawn(Arc::clone(&capture), Arc::clone(&ambient));
@@ -19,11 +53,15 @@ fn main() -> Result<()> {
     let config = Arc::new(Mutex::new(Config::load()?));
     let watch_config = Arc::clone(&config);
     let _watcher = Config::watch(move |new_cfg| {
-        eprintln!("nitwit: config reloaded: {new_cfg:?}");
-        *watch_config.lock().unwrap() = new_cfg;
+        let mut current = watch_config.lock().unwrap();
+        for (key, old, new) in new_cfg.changes_from(&current) {
+            log::info(EventData::SettingChanged { key: key.into(), old, new });
+        }
+        *current = new_cfg;
     })?;
 
-    eprintln!("nitwit: max_brightness={max_brightness}");
+    log::info(EventData::DaemonStarted { max_brightness });
+    let mut last_on_battery = None;
 
     let mut smoothed_frac = 1.0_f64;
 
@@ -36,15 +74,30 @@ fn main() -> Result<()> {
             continue;
         }
 
+        if last_on_battery != Some(status.on_battery) {
+            last_on_battery = Some(status.on_battery);
+            log::info(EventData::PowerSource {
+                on_battery: status.on_battery,
+                percent: status.percentage,
+            });
+        }
+
         if status.on_battery && status.percentage <= cfg.low_battery_sleep_pct {
-            eprintln!(
-                "nitwit: battery at {:.0}% <= {:.0}%, sleeping until >= {:.0}% or AC",
-                status.percentage, cfg.low_battery_sleep_pct, cfg.resume_pct
-            );
+            log::info(EventData::BatterySleep {
+                percent: status.percentage,
+                sleep_below: cfg.low_battery_sleep_pct,
+                resume_at: cfg.resume_pct,
+            });
+            // Nothing is sampled while asleep; write out what's buffered.
+            log::flush();
             loop {
                 std::thread::sleep(Duration::from_secs(30));
                 let s = power.status()?;
                 if !s.on_battery || s.percentage >= cfg.resume_pct {
+                    log::info(EventData::BatteryResume {
+                        percent: s.percentage,
+                        on_battery: s.on_battery,
+                    });
                     break;
                 }
             }
@@ -75,7 +128,7 @@ fn main() -> Result<()> {
                         &cfg,
                         &mut smoothed_frac,
                     ),
-                    Err(e) => eprintln!("nitwit: webcam sample failed: {e:#}"),
+                    Err(e) => log::error("webcam", format!("sample failed: {e:#}")),
                 }
                 std::thread::sleep(Duration::from_millis(interval));
             }
@@ -87,7 +140,7 @@ fn main() -> Result<()> {
             let _drain = match webcam::WebcamDrain::start(Arc::clone(&ambient)) {
                 Ok(d) => d,
                 Err(e) => {
-                    eprintln!("nitwit: failed to open webcam persistently: {e:#}");
+                    log::error("webcam", format!("failed to open persistently: {e:#}"));
                     std::thread::sleep(Duration::from_millis(cfg.ac_interval_ms));
                     continue;
                 }
@@ -128,12 +181,20 @@ fn run_cycle(
     *smoothed_frac += cfg.ema_alpha * (target - *smoothed_frac);
     let value = (*smoothed_frac * max_brightness as f64).round() as i32;
     if let Err(e) = power_devil.set_brightness(value.clamp(0, max_brightness)) {
-        eprintln!("nitwit: setting brightness failed: {e:#}");
+        log::error("power", format!("setting brightness failed: {e:#}"));
         return;
     }
-    eprintln!(
-        "nitwit: ambient={ambient_luma:.0} content={content_luma:.0} target={target:.2} smoothed={:.2} -> {value}/{max_brightness}",
-        *smoothed_frac
-    );
+    let value = value.clamp(0, max_brightness);
+    log::sample(log::Sample {
+        t_ms: log::now_ms(),
+        ambient: ambient_luma.round().clamp(0.0, 255.0) as u8,
+        content: content_luma.round().clamp(0.0, 255.0) as u8,
+        target_pm: (target * 1000.0).round().clamp(0.0, 1000.0) as u16,
+        applied: value as u32,
+        max: max_brightness as u32,
+        cfg_min_pm: (cfg.min_brightness_frac * 1000.0).round().clamp(0.0, 65_535.0) as u16,
+        cfg_max_pm: (cfg.max_brightness_frac * 1000.0).round().clamp(0.0, 65_535.0) as u16,
+        cfg_bias_pm: (cfg.bias * 1000.0).round().clamp(0.0, 65_535.0) as u16,
+    });
 }
 

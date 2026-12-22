@@ -22,6 +22,7 @@ use std::sync::{mpsc, Arc, Mutex};
 
 use anyhow::{Context, Result};
 use ash::vk;
+use nitwit_common::log::{self, EventData};
 use nitwit_common::GrayThumb;
 use pipewire as pw;
 use pw::spa;
@@ -977,12 +978,12 @@ fn run(
         resume_rx = rx;
         match result {
             Ok(()) => {
-                eprintln!(
-                    "nitwit: screen-capture session ended (resume or stream error) — reconnecting"
-                );
+                log::info(EventData::CaptureReconnecting {
+                    reason: "the capture session ended".into(),
+                });
             }
             Err(e) => {
-                eprintln!("nitwit: screen-capture session failed: {e:#} — retrying in 2s");
+                log::error("capture", format!("session failed: {e:#} — retrying in 2s"));
                 std::thread::sleep(std::time::Duration::from_secs(2));
             }
         }
@@ -1009,10 +1010,7 @@ fn run_session(
         Ok(s) => s,
         Err(e) => return (Err(e), resume_rx),
     };
-    eprintln!(
-        "nitwit: live screen capture session ready: node_id={}",
-        session.node_id
-    );
+    log::info(EventData::CaptureReady { node_id: session.node_id });
 
     let mainloop = match pw::main_loop::MainLoopRc::new(None) {
         Ok(m) => m,
@@ -1026,7 +1024,7 @@ fn run_session(
     let attached_resume = {
         let mainloop_for_quit = mainloop.clone();
         resume_rx.attach(mainloop.loop_(), move |()| {
-            eprintln!("nitwit: system resumed from suspend — reconnecting screen capture");
+            log::info(EventData::SystemResumed);
             mainloop_for_quit.quit();
         })
     };
@@ -1059,8 +1057,9 @@ fn run_stream(
         .error({
             let mainloop = mainloop.clone();
             move |id, _seq, res, message| {
-                eprintln!(
-                    "nitwit: screen-capture PipeWire core error (object {id}, {res}): {message} — reconnecting"
+                log::error(
+                    "capture",
+                    format!("PipeWire core error (object {id}, {res}): {message} — reconnecting"),
                 );
                 mainloop.quit();
             }
@@ -1089,9 +1088,9 @@ fn run_stream(
             let node_id = session.node_id;
             move |id| {
                 if id == node_id {
-                    eprintln!(
-                        "nitwit: screen-capture node {node_id} disappeared (compositor restarted?) — reconnecting"
-                    );
+                    log::info(EventData::CaptureReconnecting {
+                        reason: format!("node {node_id} disappeared (compositor restarted?)"),
+                    });
                     mainloop.quit();
                 }
             }
@@ -1124,9 +1123,9 @@ fn run_stream(
                     || (matches!(old, pw::stream::StreamState::Streaming | pw::stream::StreamState::Paused)
                         && matches!(new, pw::stream::StreamState::Unconnected));
                 if broke {
-                    eprintln!(
-                        "nitwit: screen-capture stream went from {old:?} to {new:?} — reconnecting"
-                    );
+                    log::info(EventData::CaptureReconnecting {
+                        reason: format!("stream went from {old:?} to {new:?}"),
+                    });
                     mainloop.quit();
                 }
             }
@@ -1146,10 +1145,9 @@ fn run_stream(
                 return;
             }
             let Some(vk_format) = vk_format_for(user_data.format.format()) else {
-                eprintln!(
-                    "nitwit: unhandled negotiated screen format {:?}",
-                    user_data.format.format()
-                );
+                log::info(EventData::ScreenFormatUnhandled {
+                    format: format!("{:?}", user_data.format.format()),
+                });
                 return;
             };
             let size = user_data.format.size();
@@ -1167,7 +1165,7 @@ fn run_stream(
                         let _ = tx.send(Ok(()));
                     }
                 }
-                Err(e) => eprintln!("nitwit: failed to set up the GPU mip pipeline: {e:#}"),
+                Err(e) => log::error("capture", format!("failed to set up the GPU mip pipeline: {e:#}")),
             }
         })
         .process(|stream, user_data| {
@@ -1209,11 +1207,11 @@ fn run_stream(
                     if let Err(e) =
                         pipeline.submit(user_data.gpu, src_image, src_memory, &user_data.luma)
                     {
-                        eprintln!("nitwit: submitting the GPU mip chain failed: {e:#}");
+                        log::error("capture", format!("submitting the GPU mip chain failed: {e:#}"));
                     }
                 }
                 Err(e) => {
-                    eprintln!("nitwit: importing the captured frame into Vulkan failed: {e:#}")
+                    log::error("capture", format!("importing the captured frame into Vulkan failed: {e:#}"))
                 }
             }
         })

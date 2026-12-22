@@ -15,6 +15,7 @@ use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
+use nitwit_common::log::{self, EventData};
 use zbus::blocking::{Connection, Proxy};
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
@@ -198,9 +199,7 @@ pub fn start_session() -> Result<ScreenCastSession> {
     // --- Start: shows the picker dialog only if the restore_token above was
     // missing, stale, or revoked ---
     if restore_token.is_none() {
-        eprintln!(
-            "nitwit: waiting on the screen-share picker dialog — pick a screen and confirm"
-        );
+        log::info(EventData::PickerWaiting);
     }
     let start_token = unique_token("nitwit_start");
     let mut opts: HashMap<&str, Value> = HashMap::new();
@@ -216,14 +215,13 @@ pub fn start_session() -> Result<ScreenCastSession> {
         .into_iter()
         .next()
         .context("Start returned zero streams")?;
-    eprintln!("nitwit: got PipeWire node id {node_id}");
 
     // The portal may hand back a new/rotated token even when one was
     // already supplied — always persist whatever it gives us.
     if let Some(new_token) = results.remove("restore_token") {
         if let Ok(new_token) = String::try_from(new_token) {
             if let Err(e) = save_restore_token(&new_token) {
-                eprintln!("nitwit: failed to save screen-share restore token: {e:#}");
+                log::error("capture", format!("failed to save screen-share restore token: {e:#}"));
             }
         }
     }

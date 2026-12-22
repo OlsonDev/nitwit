@@ -21,7 +21,7 @@ pub fn watch_resume(on_resume: impl Fn() + Send + 'static) -> Result<()> {
         .name("nitwit-resume-watch".into())
         .spawn(move || {
             if let Err(e) = run(on_resume) {
-                eprintln!("nitwit: suspend/resume watcher exited: {e:#}");
+                nitwit_common::log::error("power", format!("suspend/resume watcher exited: {e:#}"));
             }
         })
         .context("spawning suspend/resume watcher thread")?;
