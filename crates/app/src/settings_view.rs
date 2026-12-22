@@ -26,6 +26,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::history_view::Series;
 use gpui_kit::base::{Disableable, SliderIndicator, SliderThumb, SliderTrack};
 
 use nitwit_common::captured_brightness_shm::CapturedBrightnessShm;
@@ -151,6 +152,8 @@ pub struct SettingsView {
     pub(crate) history: crate::history_view::HistoryState,
     /// The History tab's time-span picker.
     pub(crate) span_select: Entity<SelectState<Vec<&'static str>>>,
+    /// Which status-bar number the pointer is on, for the zone tooltips.
+    bar_hover: Rc<Cell<Option<BarPart>>>,
     daemon_running: bool,
     /// Set when the Start button launches the daemon, until it shows up in
     /// `/proc` (or this deadline passes).
@@ -393,6 +396,7 @@ impl SettingsView {
             logs: crate::logs_view::LogsState::new(),
             history: crate::history_view::HistoryState::new(),
             span_select,
+            bar_hover: Rc::new(Cell::new(None)),
             daemon_running: daemon_is_running(),
             starting_until: None,
             ambient_luma: None,
@@ -1965,7 +1969,9 @@ fn read_backlight_frac() -> Option<f64> {
 enum Lead {
     Icon(IconName, Hsla),
     Swatch(Hsla),
-    Split(Hsla, Hsla),
+    /// Two colors split on the diagonal; with `Some((first, second))`, the
+    /// outer edges are drawn in those colors (the History graph's line colors).
+    Split(Hsla, Hsla, Option<(Hsla, Hsla)>),
 }
 
 /// WCAG relative luminance of a color.
@@ -2004,9 +2010,11 @@ impl Lead {
             // (and only if that pole blends in); the grey half and the
             // diagonal stay clean, so the swatch doesn't look heavier on
             // one side.
-            Lead::Split(first, second) => {
-                let outline_first = blends_in(first);
-                let outline_second = blends_in(second);
+            Lead::Split(first, second, edges) => {
+                let outline_first = edges.is_some() || blends_in(first);
+                let outline_second = edges.is_some() || blends_in(second);
+                let (color_first, color_second) = edges.unwrap_or((outline, outline));
+                let edge_width = if edges.is_some() { px(2.0) } else { px(1.0) };
                 div()
                     .size_4()
                     .flex_shrink_0()
@@ -2026,7 +2034,7 @@ impl Lead {
                                 let edge = |window: &mut Window,
                                             pts: [Point<Pixels>; 3],
                                             color: Hsla| {
-                                    let mut line = PathBuilder::stroke(px(1.0));
+                                    let mut line = PathBuilder::stroke(edge_width);
                                     line.move_to(pts[0]);
                                     line.line_to(pts[1]);
                                     line.line_to(pts[2]);
@@ -2045,7 +2053,7 @@ impl Lead {
                                             o,
                                             point(o.x, bounds.bottom()),
                                         ],
-                                        outline,
+                                        color_first,
                                     );
                                 }
                                 if outline_second {
@@ -2055,7 +2063,7 @@ impl Lead {
                                     edge(
                                         window,
                                         [point(r, bounds.origin.y), point(r, b), point(bounds.origin.x, b)],
-                                        outline,
+                                        color_second,
                                     );
                                 }
                             },
@@ -2096,23 +2104,8 @@ fn status_cell(
         .child(lead.element(bg))
 }
 
-fn percent_cell(frac: f64, lead: Lead, text_color: Hsla, bg: Hsla) -> impl IntoElement {
-    status_cell(format!("{}%", pct(frac)), "000%", lead, text_color, bg)
-}
-
 fn pct(frac: f64) -> i32 {
     (frac * 100.0).round() as i32
-}
-
-/// "73–90%" for a before/after-bias pair, or just "90%" when they round to
-/// the same whole percent.
-fn range_text(before: f64, after: f64) -> String {
-    let (b, a) = (pct(before), pct(after));
-    if b == a {
-        format!("{a}%")
-    } else {
-        format!("{b}–{a}%")
-    }
 }
 
 /// The sun glyph for a panel brightness fraction: dim (≤50%), medium (≤80%), full.
@@ -2126,18 +2119,9 @@ fn brightness_icon(frac: f64) -> IconName {
     }
 }
 
-/// One line of a status-bar hover legend.
+/// One line of a status-bar hover legend: a glyph and its label.
 #[derive(Clone)]
-enum LegendRow {
-    /// A bolder line, optionally with its own glyph.
-    Heading(Option<Lead>, SharedString),
-    /// Row: glyph, optional right-aligned value, label. Indented only when
-    /// it has a value (i.e. sits under a heading).
-    Item(Lead, Option<String>, SharedString),
-    /// Table row: glyph, label, dim left-aligned range. All the `Metric`
-    /// rows of a legend share one grid so their columns line up.
-    Metric(Lead, SharedString, SharedString),
-}
+struct LegendRow(Lead, SharedString);
 
 /// A hover legend: an optional heading line, then the given rows.
 fn legend_tooltip(
@@ -2148,76 +2132,308 @@ fn legend_tooltip(
         let heading = heading.clone();
         let rows = rows.clone();
         Tooltip::element(move |_, cx| {
-            let dim = cx.theme().muted_foreground;
             let bg = cx.theme().popover;
-            let mut container = div()
+            div()
                 .flex()
                 .flex_col()
                 .gap_1()
-                .children(heading.clone().map(|h| div().text_xs().child(h)));
-            // The Metric rows are three side-by-side columns of fixed-height
-            // cells (a CSS-grid version collapsed to nothing inside a
-            // tooltip, which has no definite width to divide up).
+                .children(heading.clone().map(|h| div().text_xs().child(h)))
+                .children(rows.iter().map(|LegendRow(lead, label)| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(lead.element(bg))
+                        .child(div().text_xs().child(label.clone()))
+                }))
+        })
+        .build(window, cx)
+    }
+}
+
+/// A number or swatch in the status bar's center and right zones that the
+/// pointer can be over. The zone's tooltip stays open as the pointer moves
+/// between these, and its content follows the one under the pointer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BarPart {
+    MaxBefore,
+    MaxAfter,
+    MaxSwatch,
+    MinBefore,
+    MinAfter,
+    MinSwatch,
+    Ambient,
+    Screen,
+    Current,
+    Target,
+}
+
+impl BarPart {
+    /// The History graph line a number stands for.
+    fn series(self) -> Option<Series> {
+        Some(match self {
+            BarPart::MaxBefore => Series::Maximum,
+            BarPart::MaxAfter => Series::MaximumBias,
+            BarPart::MinBefore => Series::Minimum,
+            BarPart::MinAfter => Series::MinimumBias,
+            BarPart::Ambient => Series::Ambient,
+            BarPart::Screen => Series::Screen,
+            BarPart::Current => Series::Current,
+            BarPart::Target => Series::Target,
+            BarPart::MaxSwatch | BarPart::MinSwatch => return None,
+        })
+    }
+}
+
+/// Everything a center or right status-bar tooltip needs to draw itself.
+#[derive(Clone)]
+struct BarTip {
+    center: bool,
+    /// `Some(dark)` on the History tab: line colors and the toggle footer.
+    hist: Option<bool>,
+    hover: Rc<Cell<Option<BarPart>>>,
+    /// Center, outside History: the percentages shown beside the rows
+    /// (all-black before / after bias, then all-white before / after).
+    values: [i32; 4],
+    current_icon: IconName,
+    /// Right, outside History: the icon colors.
+    muted: Hsla,
+    foreground: Hsla,
+    target_color: Hsla,
+}
+
+fn bar_tooltip(tip: BarTip) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    move |window, cx| {
+        let tip = tip.clone();
+        // gpui pins a tooltip where the pointer was when it appeared, so this
+        // view shifts itself by how far the pointer has moved since.
+        let anchor = window.mouse_position().x;
+        cx.new(|_| BarTipView { tip, anchor }).into()
+    }
+}
+
+/// The popup around a [`BarTip`]: styled like `Tooltip`, but with no side
+/// padding (the footer's rule spans the whole width) and following the pointer.
+struct BarTipView {
+    tip: BarTip,
+    anchor: Pixels,
+}
+
+impl Render for BarTipView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (bg, fg, border, radius, font) =
+            (theme.popover, theme.popover_foreground, theme.border, theme.radius, theme.font_family.clone());
+        let shift = window.mouse_position().x - self.anchor;
+        // Stay inside the window.
+        // Rough widths (the tooltip's own size isn't known here).
+        let width = px(match (self.tip.center, self.tip.hist.is_some()) {
+            (true, true) => 292.0,
+            (true, false) => 340.0,
+            (false, _) => 280.0,
+        });
+        // Centered on the pointer; gpui puts the tooltip's origin just past
+        // where the pointer was when it opened.
+        let far = window.viewport_size().width - self.anchor - width - px(5.0);
+        let left = (shift - width / 2.0 - px(1.0)).max(px(4.0) - self.anchor - px(1.0)).min(far);
+        div().child(
+            div()
+                .flex()
+                .font_family(font)
+                .ml(left)
+                .mt_3()
+                .mb_3()
+                .bg(bg)
+                .text_color(fg)
+                .border_1()
+                .border_color(border)
+                .shadow_md()
+                .rounded(radius)
+                .py_0p5()
+                .text_sm()
+                .child(self.tip.content(cx)),
+        )
+    }
+}
+
+impl BarTip {
+    /// Rebuilt on every frame the tooltip is up, so it follows `hover`.
+    fn content(&self, cx: &App) -> impl IntoElement {
+        let theme = cx.theme();
+        let (dim, bg, border, foreground) = (theme.muted_foreground, theme.popover, theme.border, theme.foreground);
+        let hovered = self.hover.get();
+        let focus = |part: BarPart| hovered == Some(part);
+        let color_of = |part: BarPart| match (self.hist, part.series()) {
+            (Some(dark), Some(series)) => series.color(dark),
+            _ => foreground,
+        };
+        // A fixed slot, so the chevron appearing never moves the text.
+        let marker = |part: BarPart| {
+            div().w_3().flex_shrink_0().flex().items_center().children(
+                focus(part).then(|| Icon::new(IconName::ChevronRight).small().text_color(color_of(part))),
+            )
+        };
+        // The hovered line is bold (where the font has a bold face) and in
+        // the foreground color; the others are muted. Nothing hovered: all normal.
+        let styled = |relevant: bool, bold: bool, d: Div| {
+            d.text_xs()
+                .whitespace_nowrap()
+                .when(bold, |d| d.font_weight(FontWeight::BOLD))
+                .when(hovered.is_some() && !relevant, |d| d.text_color(dim))
+        };
+
+        let mut content = div().px_2().flex().flex_col().gap_1();
+        if self.center {
+            let mid_grey = hsla(0.0, 0.0, 0.5, 1.0);
+            let hist = self.hist;
+            let group = |lead: Lead,
+                         title: &'static str,
+                         swatch: BarPart,
+                         rows: [(BarPart, Lead, i32, &'static str); 2]| {
+                let relevant = hovered.is_none()
+                    || hovered == Some(swatch)
+                    || rows.iter().any(|r| hovered == Some(r.0));
+                let mut g = div().flex().flex_col().gap_1().child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(marker(swatch))
+                        .child(lead.element(bg))
+                        .child(styled(relevant, focus(swatch), div()).font_weight(FontWeight::SEMIBOLD).child(title)),
+                );
+                for (part, swatch_lead, value, label) in rows {
+                    g = g.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .ml_5()
+                            .child(marker(part))
+                            .child(swatch_lead.element(bg))
+                            .when(hist.is_none(), |d| {
+                                d.child(styled(
+                                    hovered.is_none() || focus(part),
+                                    focus(part),
+                                    div().relative(),
+                                )
+                                .child(div().invisible().child("000%"))
+                                .child(div().absolute().top_0().right_0().child(format!("{value}%"))))
+                            })
+                            .child(styled(hovered.is_none() || focus(part), focus(part), div()).child(label)),
+                    );
+                }
+                g
+            };
+            let edges = |a: BarPart, b: BarPart| {
+                hist.map(|dark| (a.series().unwrap().color(dark), b.series().unwrap().color(dark)))
+            };
+            let swatch = |part: BarPart, plain: Hsla| Lead::Swatch(match (hist, part.series()) {
+                (Some(dark), Some(series)) => series.color(dark),
+                _ => plain,
+            });
+            content = content
+                .child(group(
+                    Lead::Split(black(), mid_grey, edges(BarPart::MaxBefore, BarPart::MaxAfter)),
+                    "Maximum brightness (all-black content)",
+                    BarPart::MaxSwatch,
+                    [
+                        (BarPart::MaxBefore, swatch(BarPart::MaxBefore, black()), self.values[0], "Before bias"),
+                        (BarPart::MaxAfter, swatch(BarPart::MaxAfter, mid_grey), self.values[1], "After bias"),
+                    ],
+                ))
+                .child(group(
+                    Lead::Split(white(), mid_grey, edges(BarPart::MinBefore, BarPart::MinAfter)),
+                    "Minimum brightness (all-white content)",
+                    BarPart::MinSwatch,
+                    [
+                        (BarPart::MinBefore, swatch(BarPart::MinBefore, white()), self.values[2], "Before bias"),
+                        (BarPart::MinAfter, swatch(BarPart::MinAfter, mid_grey), self.values[3], "After bias"),
+                    ],
+                ));
+        } else {
+            // A grid of fixed-height cells (see `legend_tooltip` for why not CSS grid).
             let cell = || div().h_5().flex().items_center();
-            let (mut icons, mut labels, mut ranges) = (
+            let icon_color = |part: BarPart| match (self.hist, part) {
+                (Some(_), _) => color_of(part),
+                (None, BarPart::Current) => self.foreground,
+                (None, BarPart::Target) => self.target_color,
+                _ => self.muted,
+            };
+            let rows: [(BarPart, IconName, &str, &str); 4] = [
+                (BarPart::Ambient, IconName::Webcam, "Ambient light from webcam", "0–255"),
+                (BarPart::Screen, IconName::Monitor, "Screen content luma", "0–255"),
+                (BarPart::Current, self.current_icon, "Current screen brightness", "0–100%"),
+                (BarPart::Target, IconName::Target, "Target screen brightness", "0–100%"),
+            ];
+            let (mut markers, mut icons, mut labels, mut ranges) = (
+                div().flex().flex_col().gap_1(),
                 div().flex().flex_col().gap_1(),
                 div().flex().flex_col().gap_1(),
                 div().flex().flex_col().gap_1(),
             );
-            let mut has_grid = false;
-            for row in rows.iter() {
-                match row {
-                    LegendRow::Heading(lead, text) => {
-                        container = container.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .children(lead.map(|l| l.element(bg)))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(text.clone()),
-                                ),
-                        );
-                    }
-                    LegendRow::Item(lead, value, label) => {
-                        container = container.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .when(value.is_some(), |d| d.ml_4())
-                                .child(lead.element(bg))
-                                .children(value.clone().map(|v| {
-                                    div()
-                                        .relative()
-                                        .text_xs()
-                                        .child(div().invisible().child("000%"))
-                                        .child(div().absolute().top_0().right_0().child(v))
-                                }))
-                                .child(div().text_xs().child(label.clone())),
-                        );
-                    }
-                    LegendRow::Metric(lead, label, range) => {
-                        has_grid = true;
-                        icons = icons.child(cell().child(lead.element(bg)));
-                        labels = labels.child(cell().text_xs().whitespace_nowrap().child(label.clone()));
-                        ranges = ranges
-                            .child(cell().text_xs().whitespace_nowrap().text_color(dim).child(range.clone()));
+            for (part, icon, label, range) in rows {
+                let on = hovered.is_none() || focus(part);
+                markers = markers.child(cell().child(marker(part)));
+                icons = icons.child(cell().child(Lead::Icon(icon, icon_color(part)).element(bg)));
+                labels = labels.child(cell().child(styled(on, focus(part), div()).child(label)));
+                ranges = ranges.child(cell().text_xs().whitespace_nowrap().text_color(dim).child(range));
+            }
+            content = content.child(div().flex().gap_x_2().child(markers).child(icons).child(labels).child(ranges));
+        }
+
+        let toggle = self.hist.map(|dark| {
+            let color = hovered.and_then(BarPart::series).map_or(dim, |s| s.color(dark));
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                // Full width: the tooltip itself has no side padding.
+                .child(div().h(px(1.0)).w_full().bg(border))
+                .child(
+                    div()
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(dim)
+                        .child(Icon::new(gpui_kit::assets::IconName::MouseLeft).small())
+                        .child("Toggle")
+                        .child(line_sketch(color)),
+                )
+        });
+        div().flex().flex_col().gap_1().child(content).children(toggle)
+    }
+}
+
+/// A short hand-drawn sample of a graph line, wobbly like a noisy reading.
+fn line_sketch(color: Hsla) -> impl IntoElement {
+    // (x, y) in a 40 × 12 box.
+    const POINTS: [(f32, f32); 14] = [
+        (0.0, 6.0), (3.0, 4.0), (6.0, 7.5), (9.0, 3.5), (12.0, 6.5), (16.0, 5.0), (19.0, 8.0),
+        (22.0, 4.0), (26.0, 6.0), (29.0, 3.0), (32.0, 5.5), (35.0, 7.0), (37.5, 4.5), (40.0, 6.0),
+    ];
+    div().w(px(40.0)).h(px(12.0)).flex_shrink_0().child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let at = |&(x, y): &(f32, f32)| point(bounds.origin.x + px(x), bounds.origin.y + px(y));
+                let mut line = PathBuilder::stroke(px(1.5));
+                for (i, p) in POINTS.iter().enumerate() {
+                    if i == 0 {
+                        line.move_to(at(p));
+                    } else {
+                        line.line_to(at(p));
                     }
                 }
-            }
-            if has_grid {
-                container = container.child(
-                    div().flex().gap_x_2().child(icons).child(labels).child(ranges),
-                );
-            }
-            container
-        })
-        .build(window, cx)
-    }
+                if let Ok(path) = line.build() {
+                    window.paint_path(path, color);
+                }
+            },
+        )
+        .size_full(),
+    )
 }
 
 impl SettingsView {
@@ -2334,6 +2550,106 @@ impl SettingsView {
     /// Center and right only exist while the daemon is publishing data
     /// (Captured brightness connected) — otherwise there's nothing real to
     /// show, and the thumbnails and daemon state already say why.
+    /// A hover target in the status bar's center or right zone: tells the
+    /// zone's tooltip which part the pointer is on. (The zone clears it on leaving.)
+    fn bar_part(&self, part: BarPart, cx: &mut Context<Self>) -> Stateful<Div> {
+        div()
+            .id(("bar-part", part as usize))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered && this.bar_hover.get() != Some(part) {
+                    this.bar_hover.set(Some(part));
+                    cx.notify();
+                }
+            }))
+    }
+
+    /// Makes a bar part a toggle for its graph line (History tab only).
+    fn bar_toggle(&self, el: Stateful<Div>, part: BarPart, cx: &mut Context<Self>) -> Stateful<Div> {
+        match (self.tab == Tab::History, part.series()) {
+            (true, Some(series)) => el
+                .cursor_pointer()
+                .opacity(if self.history.shown[series.index()] { 1.0 } else { 0.35 })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.history.toggle(series);
+                    cx.notify();
+                })),
+            _ => el,
+        }
+    }
+
+    /// Color of a bar part's number: its line's color on the History tab.
+    fn bar_color(&self, part: BarPart, dark: bool, fallback: Hsla) -> Hsla {
+        match (self.tab == Tab::History, part.series()) {
+            (true, Some(series)) => series.color(dark),
+            _ => fallback,
+        }
+    }
+
+    /// A center cell: "before–after" bias numbers, each its own hover (and,
+    /// on the History tab, toggle) target, then the swatch.
+    #[allow(clippy::too_many_arguments)]
+    fn range_cell(
+        &self,
+        parts: (BarPart, BarPart, BarPart),
+        fracs: (f64, f64),
+        lead: Lead,
+        dark: bool,
+        text: Hsla,
+        bar_color: Hsla,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (before, after, swatch) = parts;
+        let first = self
+            .bar_toggle(self.bar_part(before, cx), before, cx)
+            .text_color(self.bar_color(before, dark, text))
+            .child(format!("{}", pct(fracs.0)));
+        let second = self
+            .bar_toggle(self.bar_part(after, cx), after, cx)
+            .text_color(self.bar_color(after, dark, text))
+            .child(format!("{}%", pct(fracs.1)));
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .relative()
+                    .text_xs()
+                    .child(div().invisible().child("000–000%"))
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .flex()
+                            .child(first)
+                            .child(div().text_color(hsla(0.0, 0.0, 0.5, 1.0)).child("–"))
+                            .child(second),
+                    ),
+            )
+            .child(self.bar_part(swatch, cx).child(lead.element(bar_color)))
+    }
+
+    /// A right-zone cell: a number and its glyph as one hover (and, on the
+    /// History tab, toggle) target.
+    #[allow(clippy::too_many_arguments)]
+    fn value_cell(
+        &self,
+        part: BarPart,
+        text: String,
+        widest: &'static str,
+        icon: IconName,
+        dark: bool,
+        fallback: Hsla,
+        bar_color: Hsla,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let color = self.bar_color(part, dark, fallback);
+        self.bar_toggle(self.bar_part(part, cx), part, cx)
+            .child(status_cell(text, widest, Lead::Icon(icon, color), color, bar_color))
+    }
+
     fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (muted, accent) = (theme.muted_foreground, theme.primary);
@@ -2410,9 +2726,8 @@ impl SettingsView {
                     }
                     .into(),
                 ),
-                vec![LegendRow::Item(
+                vec![LegendRow(
                     Lead::Icon(if running || frozen { IconName::RotateCw } else { IconName::Play }, muted),
-                    None,
                     if running || frozen {
                         "Restart the daemon"
                     } else {
@@ -2422,75 +2737,185 @@ impl SettingsView {
                 )],
             ));
 
-        // Data zones: only when the daemon is publishing real numbers.
-        let data = self.ambient_luma.zip(self.screen_luma).filter(|_| !frozen);
+        // Data zones: only when the daemon is publishing real numbers. On
+        // the History tab they double as that graph's legend: tinted with
+        // its line colors, clickable to show or hide a line, and showing
+        // the readings under the graph cursor while it is hovered (or the
+        // latest reading when the daemon isn't publishing).
+        let hist = self.tab == Tab::History;
+        let dark_bar = relative_luminance(bar_color) < 0.5;
+        let live = self.ambient_luma.zip(self.screen_luma).filter(|_| !frozen);
+        let sample = if hist {
+            self.history.hovered_sample().or_else(|| {
+                if live.is_none() { self.history.last_sample() } else { None }
+            })
+        } else {
+            None
+        };
+        let data = sample
+            .map(|s| (f64::from(s.ambient), f64::from(s.content)))
+            .or(live);
         let (center, right) = match data {
             None => (None, None),
             Some((ambient, screen)) => {
-                // Same formula the daemon uses, with content pinned at
-                // black (0) / white (255), and bias neutral (1.0) vs. the
-                // configured one.
-                let at = |content: f64, bias: f64| {
-                    let cfg = Config { bias, ..self.config.clone() };
-                    target_fraction(ambient, content, &cfg)
-                };
-                let bias = self.config.bias;
-                let (black_before, black_after) = (at(0.0, 1.0), at(0.0, bias));
-                let (white_before, white_after) = (at(255.0, 1.0), at(255.0, bias));
+                let (black_before, black_after, white_before, white_after, target, os) =
+                    match &sample {
+                        Some(s) => {
+                            let r = s.ranges();
+                            (
+                                r.black_before,
+                                r.black_after,
+                                r.white_before,
+                                r.white_after,
+                                s.target_frac(),
+                                Some(s.applied_frac()),
+                            )
+                        }
+                        None => {
+                            // Same formula the daemon uses, with content
+                            // pinned at black (0) / white (255), and bias
+                            // neutral (1.0) vs. the configured one.
+                            let at = |content: f64, bias: f64| {
+                                let cfg = Config { bias, ..self.config.clone() };
+                                target_fraction(ambient, content, &cfg)
+                            };
+                            let bias = self.config.bias;
+                            (
+                                at(0.0, 1.0),
+                                at(0.0, bias),
+                                at(255.0, 1.0),
+                                at(255.0, bias),
+                                target_fraction(ambient, screen, &self.config),
+                                self.os_brightness_frac,
+                            )
+                        }
+                    };
                 // Next to its full-contrast pole, one middle grey reads clearly for both.
                 let mid_grey = hsla(0.0, 0.0, 0.5, 1.0);
-                let min_lead = Lead::Split(black(), mid_grey);
-                let max_lead = Lead::Split(white(), mid_grey);
-                let center = div()
-                    .id("status-center")
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(status_cell(range_text(black_before, black_after), "000–000%", min_lead, foreground, bar_color))
-                    .child(status_cell(range_text(white_before, white_after), "000–000%", max_lead, foreground, bar_color))
-                    .tooltip(legend_tooltip(
-                        None,
-                        vec![
-                            LegendRow::Heading(Some(min_lead), "Minimum brightness (all-black content)".into()),
-                            LegendRow::Item(Lead::Swatch(black()), Some(format!("{}%", pct(black_before))), "Before bias".into()),
-                            LegendRow::Item(Lead::Swatch(mid_grey), Some(format!("{}%", pct(black_after))), "After bias".into()),
-                            LegendRow::Heading(Some(max_lead), "Maximum brightness (all-white content)".into()),
-                            LegendRow::Item(Lead::Swatch(white()), Some(format!("{}%", pct(white_before))), "Before bias".into()),
-                            LegendRow::Item(Lead::Swatch(mid_grey), Some(format!("{}%", pct(white_after))), "After bias".into()),
-                        ],
-                    ));
-                let target = target_fraction(ambient, screen, &self.config);
+                // All-black content gets the brightest panel, all-white the dimmest.
+                let edges = |a: Series, b: Series| hist.then(|| (a.color(dark_bar), b.color(dark_bar)));
+                let current_icon = brightness_icon(os.unwrap_or(1.0));
                 // The target is the accent color while the panel is still
                 // heading toward it, and plain foreground (like the current
                 // brightness beside it) once it's within
                 // `TARGET_SETTLED_TOLERANCE` — the daemon's smoothing
                 // takes a long time to close the last sliver.
-                let target_color = match self.os_brightness_frac {
+                let target_color = match os {
                     Some(os) if (os - target).abs() <= TARGET_SETTLED_TOLERANCE => foreground,
                     _ => accent,
                 };
+                let tip = |center: bool| BarTip {
+                    center,
+                    hist: hist.then_some(dark_bar),
+                    hover: self.bar_hover.clone(),
+                    values: [pct(black_before), pct(black_after), pct(white_before), pct(white_after)],
+                    current_icon,
+                    muted,
+                    foreground,
+                    target_color,
+                };
+                let center = div()
+                    .id("status-center")
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_2()
+                    .child(self.range_cell(
+                        (BarPart::MaxBefore, BarPart::MaxAfter, BarPart::MaxSwatch),
+                        (black_before, black_after),
+                        Lead::Split(black(), mid_grey, edges(Series::Maximum, Series::MaximumBias)),
+                        dark_bar,
+                        foreground,
+                        bar_color,
+                        cx,
+                    ))
+                    .child(self.range_cell(
+                        (BarPart::MinBefore, BarPart::MinAfter, BarPart::MinSwatch),
+                        (white_before, white_after),
+                        Lead::Split(white(), mid_grey, edges(Series::Minimum, Series::MinimumBias)),
+                        dark_bar,
+                        foreground,
+                        bar_color,
+                        cx,
+                    ))
+                    .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _, cx| {
+                        // The open tooltip follows the pointer.
+                        if this.bar_hover.get().is_some() {
+                            cx.notify();
+                        }
+                    }))
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        // Leaving a zone forgets which part was under the pointer.
+                        if !*hovered && this.bar_hover.get().is_some() {
+                            this.bar_hover.set(None);
+                            cx.notify();
+                        }
+                    }))
+                    .tooltip(bar_tooltip(tip(true)));
                 let mut right = div()
                     .id("status-right")
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(status_cell(format!("{ambient:.0}"), "000", Lead::Icon(IconName::Webcam, muted), muted, bar_color))
-                    .child(status_cell(format!("{screen:.0}"), "000", Lead::Icon(IconName::Monitor, muted), muted, bar_color));
-                if let Some(os) = self.os_brightness_frac {
-                    right = right.child(percent_cell(os, Lead::Icon(brightness_icon(os), foreground), foreground, bar_color));
+                    .px_2()
+                    .child(self.value_cell(
+                        BarPart::Ambient,
+                        if hist { format!("{:.0}%", ambient / 255.0 * 100.0) } else { format!("{ambient:.0}") },
+                        if hist { "000%" } else { "000" },
+                        IconName::Webcam,
+                        dark_bar,
+                        muted,
+                        bar_color,
+                        cx,
+                    ))
+                    .child(self.value_cell(
+                        BarPart::Screen,
+                        if hist { format!("{:.0}%", screen / 255.0 * 100.0) } else { format!("{screen:.0}") },
+                        if hist { "000%" } else { "000" },
+                        IconName::Monitor,
+                        dark_bar,
+                        muted,
+                        bar_color,
+                        cx,
+                    ));
+                if let Some(os) = os {
+                    right = right.child(self.value_cell(
+                        BarPart::Current,
+                        format!("{}%", pct(os)),
+                        "000%",
+                        brightness_icon(os),
+                        dark_bar,
+                        foreground,
+                        bar_color,
+                        cx,
+                    ));
                 }
                 let right = right
-                    .child(percent_cell(target, Lead::Icon(IconName::Target, target_color), target_color, bar_color))
-                    .tooltip(legend_tooltip(
-                        None,
-                        vec![
-                            LegendRow::Metric(Lead::Icon(IconName::Webcam, muted), "Ambient light from webcam".into(), "0–255".into()),
-                            LegendRow::Metric(Lead::Icon(IconName::Monitor, muted), "Screen content luma".into(), "0–255".into()),
-                            LegendRow::Metric(Lead::Icon(brightness_icon(self.os_brightness_frac.unwrap_or(1.0)), foreground), "Current screen brightness".into(), "0–100%".into()),
-                            LegendRow::Metric(Lead::Icon(IconName::Target, target_color), "Target screen brightness".into(), "0–100%".into()),
-                        ],
-                    ));
-                (Some(center), Some(right))
+                    .child(self.value_cell(
+                        BarPart::Target,
+                        format!("{}%", pct(target)),
+                        "000%",
+                        IconName::Target,
+                        dark_bar,
+                        target_color,
+                        bar_color,
+                        cx,
+                    ))
+                    .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _, cx| {
+                        // The open tooltip follows the pointer.
+                        if this.bar_hover.get().is_some() {
+                            cx.notify();
+                        }
+                    }))
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        // Leaving a zone forgets which part was under the pointer.
+                        if !*hovered && this.bar_hover.get().is_some() {
+                            this.bar_hover.set(None);
+                            cx.notify();
+                        }
+                    }))
+                    .tooltip(bar_tooltip(tip(false)));
+                (Some(center.into_any_element()), Some(right.into_any_element()))
             }
         };
 
@@ -2500,15 +2925,17 @@ impl SettingsView {
             .w_full()
             .h(STATUS_BAR_HEIGHT)
             .flex()
-            .items_center()
-            .px_3()
+            // The bar itself pads only 2px; the zones fill what's left and pad
+            // themselves, so their whole padded area triggers their tooltips.
+            .items_stretch()
+            .p_0p5()
             .border_t_1()
             .border_color(border)
             .bg(bar_bg)
             .text_color(foreground)
-            .child(div().flex_1().flex().justify_start().child(left))
+            .child(div().flex_1().flex().items_center().justify_start().px_2().child(left))
             .children(center)
-            .child(div().flex_1().flex().justify_end().children(right))
+            .child(div().flex_1().flex().items_stretch().justify_end().children(right))
     }
 }
 
