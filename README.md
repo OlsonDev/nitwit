@@ -7,7 +7,7 @@ screen-brightness balance a dedicated ambient light sensor would, since this
 laptop doesn't have one.
 
 <p align="center">
-  <img src="assets/screenshots/app-window.png" alt="The settings window, with Settings and Logs tabs, an Enabled switch and theme-picker button, brightness-range, bias, smoothing and battery sliders, live webcam and screen-content averaging-pyramid thumbnails, and a status bar showing the daemon state, brightness ranges and current and target brightness" width="600" />
+  <img src="assets/screenshots/app-window.png" alt="The settings window, with Settings, History and Logs tabs, an Enabled switch and theme-picker button, brightness-range, bias, smoothing and battery sliders, live webcam and screen-content averaging-pyramid thumbnails, and a status bar showing the daemon state, brightness ranges and current and target brightness" width="600" />
 </p>
 
 ### The status bar
@@ -15,16 +15,69 @@ laptop doesn't have one.
 The bar along the bottom of the window shows whether the daemon is running
 (with a button to start or restart it), the brightness ranges currently in
 use, the webcam and screen readings, and the current and target screen
-brightness. Hover any part of it for a legend:
+brightness. Hover the daemon state for what it is and a button to restart it:
 
 <p align="center">
   <img src="assets/screenshots/status-tooltip-daemon.png" alt="Hovering the daemon state shows Daemon running and a Restart the daemon action" width="560" />
 </p>
+
+The two zones to the right each have a single tooltip that stays open and
+follows the pointer: it is centered on it, and the line under the pointer gets
+a chevron and the foreground color while the rest are muted. The ranges are the
+minimum brightness (for all-white content) and maximum (for all-black content),
+each before and after the bias is applied:
+
 <p align="center">
-  <img src="assets/screenshots/status-tooltip-ranges.png" alt="Hovering the brightness ranges shows the minimum brightness for all-black content and the maximum for all-white content, each before and after the bias is applied" width="560" />
+  <img src="assets/screenshots/status-tooltip-ranges.png" alt="Hovering the brightness ranges lists the maximum brightness for all-black content and the minimum for all-white content, each before and after bias, with the hovered row marked by a chevron and the rest muted" width="560" />
 </p>
 <p align="center">
-  <img src="assets/screenshots/status-tooltip-legend.png" alt="Hovering the readings on the right explains each: ambient light from the webcam, screen content luma, current screen brightness and target screen brightness" width="560" />
+  <img src="assets/screenshots/status-tooltip-legend.png" alt="Hovering the readings on the right explains each: ambient light from the webcam, screen content luma, current screen brightness and target screen brightness, with the hovered row marked by a chevron" width="560" />
+</p>
+
+### Logs
+
+The daemon records what it does in `~/.local/state/nitwit`: events (settings
+changes, power and battery state, screen-capture sessions, errors) as lines of
+JSON, and every brightness reading in a compact binary file per day. The Logs
+tab is a feed of the events, newest first, with filter chips for Settings, App
+state, Brightness and Verbose and an "Errors only" switch. A brightness line
+appears each time the panel settles at a new level, with the webcam and screen
+luma readings it settled on:
+
+<p align="center">
+  <img src="assets/screenshots/logs-feed.png" alt="The Logs tab with every chip on: brightness changes with their webcam and screen readings, a bias change, power and capture events, and errors from Power and Webcam in red" width="600" />
+</p>
+
+### History
+
+The History tab graphs those readings. **Live** (the default) slides along the
+last 15 minutes; **1 hour** and **24 hours** show a clock hour or a calendar
+day, with ‹ and › stepping to the nearest one that has data and **Now** (or
+**Today**) jumping back; **Fit day** zooms to a day's first and last readings,
+and **Fit visited** keeps the widest span of the days you have looked at. The
+Table view lists the same day's readings. Below 830 px the span control becomes
+a dropdown.
+
+<p align="center">
+  <img src="assets/screenshots/history-graph.png" alt="The History tab showing a day as eight colored lines in Fit day mode, the span control as a button group, the pointer over the graph, and the status bar showing the values at that moment" width="640" />
+</p>
+<p align="center">
+  <img src="assets/screenshots/history-narrow.png" alt="The History tab at the default width, where the span control is a dropdown, showing yesterday in 24 hours mode with gaps where the laptop was asleep" width="600" />
+</p>
+<p align="center">
+  <img src="assets/screenshots/history-table.png" alt="The History tab's Table view listing a day's readings: time, ambient, screen, target and applied" width="600" />
+</p>
+
+On this tab the status bar doubles as the graph's legend: each number is
+tinted in its line's color, clicking it shows or hides the line, and while the
+pointer is over the graph the numbers show that moment's values. Their
+tooltips name the lines and draw a short sample of each:
+
+<p align="center">
+  <img src="assets/screenshots/history-tooltip-ranges.png" alt="Hovering a range on the History tab lists the four maximum and minimum lines with graph-colored swatches, and a Toggle footer with a sample of the hovered line" width="560" />
+</p>
+<p align="center">
+  <img src="assets/screenshots/history-tooltip-legend.png" alt="Hovering the readings on the History tab lists the ambient, screen, current and target lines in their colors" width="560" />
 </p>
 
 ### Themes
