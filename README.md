@@ -85,8 +85,8 @@ tooltips name the lines and draw a short sample of each:
 The palette button next to Enabled opens a theme picker as a sheet on the
 right: System, Light and Dark shortcuts, then a scrolling list of bundled
 themes (NumPad `+`/`-` cycles through them). The choice is remembered between
-launches. Two switches adjust how a theme is applied: **Theme Switches like
-Sliders** draws switch thumbs the way slider thumbs are drawn, and **Use
+launches. Two switches adjust how a theme is applied: **Theme switches like
+sliders** draws switch thumbs the way slider thumbs are drawn, and **Use
 titlebar background color** matches the tab bar and status bar to your KDE
 titlebar.
 
@@ -97,7 +97,7 @@ titlebar.
   <img src="assets/screenshots/app-hybrid-dark-default.png" alt="The settings window in Hybrid Dark with the picker closed and both switches off, so the Enabled switch has the theme's grey thumb" width="600" />
 </p>
 <p align="center">
-  <img src="assets/screenshots/theme-picker-switches-like-sliders.png" alt="The theme picker with Theme Switches like Sliders turned on" width="600" />
+  <img src="assets/screenshots/theme-picker-switches-like-sliders.png" alt="The theme picker with Theme switches like sliders turned on" width="600" />
 </p>
 <p align="center">
   <img src="assets/screenshots/app-hybrid-dark.png" alt="The settings window in Hybrid Dark with the picker closed" width="600" />
@@ -134,17 +134,18 @@ jarring, and there's no automatic correction.
 
 - **No ambient light sensor.**
 - **A webcam**, which can stand in as a rough ambient-light proxy.
-- **A hybrid GPU laptop** (Intel iGPU + NVIDIA RTX 4090), which changes how
-  zero-copy GPU work has to be wired up — compute has to happen on whichever
-  GPU actually produced a given frame.
+- **A hybrid GPU laptop** (Intel iGPU + NVIDIA RTX 4090): the screen's frames
+  are produced on the iGPU, so that is where the brightness work runs (see
+  [Under the hood](#under-the-hood)).
 
 The desktop is KDE Plasma on Wayland, which is what makes D-Bus services
-like PowerDevil (brightness) and KWin's screenshot/screencast interfaces
-(screen capture) the right tools below, instead of X11-era approaches.
+like PowerDevil (brightness) and the `xdg-desktop-portal` ScreenCast
+interface (screen capture) the right tools below, instead of X11-era
+approaches.
 
 ## Design
 
-Two brightness signals are combined every frame:
+Two brightness signals are combined every cycle:
 
 1. **Ambient light**, approximated from the webcam.
 2. **Content brightness**, i.e. how bright/white what's currently on screen
@@ -152,54 +153,135 @@ Two brightness signals are combined every frame:
 
 When the room is dark *and* the content is bright, the panel dims toward a
 floor (never fully black). When the room is bright, or the content is dark,
-brightness stays high. The target is smoothed over time so it doesn't flicker
-or jump.
+brightness stays high. The target is smoothed with an exponential moving
+average (the Smoothing slider) so it doesn't flicker or jump, and the bias
+slider scales the whole range up or down.
 
-Two efficiency principles drive the implementation:
+Power state matters throughout: on AC, sampling runs every 5 s; on battery it
+is throttled (every 20 s, then every 45 s below a configurable charge); below
+a low-battery floor, sampling stops entirely until charge recovers.
 
-- **Race-to-sleep**: do the work in a fast burst, then return to idle,
-  rather than spreading cheaper work over a longer wall-clock window. Matters
-  on battery.
-- **Ride existing GPU work, don't wake new hardware for it**: the screen is
-  already being composited by the GPU every frame, so averaging its
-  brightness there is nearly free. The webcam, by contrast, is read as raw
-  `YUYV` frames (luma already sitting there, uncompressed) on the CPU — the
-  GPU/hardware JPEG decode path is deliberately *not* used, since waking a
-  power-gated decode block for a tiny image every frame would likely cost
-  more energy than it saves.
+## Under the hood
 
-Power state matters throughout: on AC, sampling runs continuously and often;
-on battery it's throttled; below a low-battery floor, sampling stops
-entirely until charge recovers.
+Everything here is in service of one rule: the daemon should cost close to
+nothing while it runs all day.
+
+**Race-to-sleep.** Do the work in a fast burst, then return to idle, rather
+than spreading cheaper work over a longer wall-clock window. Matters on
+battery.
+
+**Screen: zero-copy, on the GPU that already has the frame.**
+- The portal's ScreenCast session (negotiated over D-Bus, with
+  `persist_mode` and a saved restore token so the picker dialog appears once)
+  hands the daemon a [PipeWire](https://pipewire.org/) stream of `dmabuf`
+  frames. A frame is never copied through the CPU: its file descriptor is
+  imported straight into Vulkan as a `VkImage` (`VK_EXT_external_memory_dma_buf`
+  with `VK_EXT_image_drm_format_modifier`, so the compositor's tiling and
+  modifier are honored).
+- The Vulkan device is the Intel iGPU's, because on a hybrid laptop that is
+  the GPU that composited the frame; importing it into the RTX 4090 would force
+  a cross-device copy.
+- The average is a **mip chain**, not a custom reduction shader:
+  `vkCmdBlitImage` halves the image level by level, using the hardware's
+  texture filtering, until a 1×1 texel remains, and that texel *is* the mean
+  color (the auto-exposure technique from game engines). Only that one texel
+  is read back, from a host-visible image.
+- It is **asynchronous and lossy on purpose**: at most one mip-chain submission
+  is ever in flight, checked with a non-blocking `vkGetFenceStatus` (never
+  `vkWaitForFences`), and a frame that arrives while the GPU is still busy is
+  dropped. The result is published as the bits of an `f64` in an `AtomicU64`,
+  so the main loop reads it lock-free, whenever it likes. The EMA smoothing
+  absorbs the resulting jitter.
+- The intermediate mip levels are only read back for the app's "Captured
+  brightness" thumbnails when the app asks for them (a flag in shared memory,
+  below), so with the window closed the extra blits and readbacks never run.
+
+**Webcam: raw `YUYV`, summed with SIMD.**
+- The camera is read as uncompressed `YUYV` through V4L2 memory-mapped buffers
+  (`v4l`). Luma is every other byte, so there is no JPEG decode, and the
+  hardware decode path is deliberately *not* used: waking a power-gated decode
+  block for a tiny image would cost more energy than it saves.
+- The mean is computed with an AVX2 kernel (`vpsadbw` on the luma bytes after
+  masking out chroma), chosen at runtime with `is_x86_feature_detected!`:
+  8.8 µs against 40.9 µs for the scalar loop on a 640×480 frame, 4.65× faster,
+  with the sums checked identical.
+- On AC a background thread keeps one stream drained, so a reading is never
+  more than one frame old however rarely it is asked for (an idle V4L2 buffer
+  ring fills and stalls, and the next read would be seconds stale). On battery
+  the device is opened per sample and released between them.
+
+**Shared memory instead of sockets.** The daemon and the app share two
+memory-mapped regions in `$XDG_RUNTIME_DIR` (`memmap2`), with no connection or
+accept loop on either side:
+- *Captured brightness*: the current webcam and screen luma plus up to five
+  mip-chain thumbnails per source, guarded by a **seqlock** (a sequence counter
+  that is odd mid-write), since a torn read costs one glitched thumbnail and
+  never a wrong brightness decision. The same region carries the app's
+  "please compute thumbnails" flag back to the daemon.
+- *Live samples*: a single-writer ring of 1,024 readings and an atomic count
+  of how many were ever written. The writer fills a slot then bumps the count;
+  a reader copies out whatever is newer than the count it last saw, and drops
+  a batch if the writer lapped it (over an hour at one reading per 5 s) rather
+  than return torn slots. This is what makes the History tab's Live view
+  update the moment a reading is taken, instead of up to a minute later.
+
+**Event-driven IPC, not polling.**
+- **D-Bus** (`zbus`): `org.kde.Solid.PowerManagement` to set the brightness
+  and, in the app, to *listen* for its `brightnessChanged` signal, so the
+  status bar updates the instant the brightness does; UPower for AC and
+  battery state; logind's `PrepareForSleep` to reconnect the screen capture
+  after a suspend (a resume is known to break the portal session); and the
+  portal's `CreateSession`, `SelectSources` and `Start` requests.
+- **inotify** (`notify`) on `~/.config/nitwitrc`, so a slider moved in the app
+  or the tray reaches the daemon without restarting it. A save is several
+  events, so the watcher waits for the burst to settle and ignores a
+  half-written file.
+- The app is **single-instance** over a Unix socket in `$XDG_RUNTIME_DIR`: a
+  second launch sends a one-word `show` message to the first and exits. The
+  tray (`ksni`, the `StatusNotifierItem` protocol, no Qt or GTK) runs on its
+  own thread and hands "Open Nitwit" and click events to the window's thread
+  over a channel.
+
+**A log that is cheap to keep.** Rare events (setting changes, power and
+capture state, errors) are lines of JSON in `events.jsonl`. The readings, one
+every few seconds, would be about 2 MB a day as JSON, so they go in a binary
+column store, `brightness-YYYY-MM-DD.bin`:
+- Each block holds the readings for a stretch with the same range settings and
+  is written column by column, because a column of small deltas compresses far
+  better than interleaved rows.
+- **Delta-of-delta encoding** for timestamps (the sampling interval is a
+  constant 5 s, so nearly every entry is 0) and plain **deltas** for ambient,
+  content, target and applied brightness, all as **zigzag varints** so small
+  negative steps stay one byte.
+- Each block is then **zlib**-compressed (`flate2`) and appended with a length
+  prefix: a crash or partial write can only damage the last block, which
+  readers skip. Roughly 7 bytes per reading in practice.
+- The settings in force (min, max, bias) are stored per block, so the History
+  graph's range lines show the settings each day was recorded under, not
+  today's.
 
 ## Tech stack
 
 Everything is Rust. Pieces that talk to the system:
 
-- **[`v4l`](https://docs.rs/v4l)** — V4L2 bindings, used to read the webcam
-  as raw `YUYV` frames (no JPEG decode needed).
-- **[`zbus`](https://docs.rs/zbus)** — D-Bus client, used to call KDE's
-  `PowerDevil` (set screen brightness) and `UPower` (AC/battery state).
-- **KWin's `ScreenShot2` D-Bus interface / the `xdg-desktop-portal`
-  ScreenCast + [PipeWire](https://pipewire.org/)** — screen capture. The
-  portal path negotiates a live, GPU-resident (`dmabuf`-backed) frame stream
-  instead of polling one screenshot at a time.
-- **Vulkan/EGL compute (mipmap-chain averaging)** — rather than a custom
-  reduction shader, a full mipmap chain is generated down to 1×1; that final
-  texel *is* the image's average color, using only standard hardware texture
-  filtering. A known technique from game-engine auto-exposure.
-- **[`ksni`](https://docs.rs/ksni)** — implements the Linux
-  `StatusNotifierItem` D-Bus protocol, i.e. a system tray icon, without any
-  Qt/GTK dependency.
-- **[`gpui-kit`](https://crates.io/crates/gpui-kit)** — the GPU-rendered GUI
-  toolkit (gpui and gpui-component) behind the small settings window:
-  sensitivity and brightness-range sliders, a theme picker, a status bar, plus
-  live captured-brightness visualizations (the webcam's luma reading as a
-  grayscale bitmap, the mipmap reduction in progress).
+- **[`v4l`](https://docs.rs/v4l)**: V4L2 bindings for the webcam.
+- **[`zbus`](https://docs.rs/zbus)**: D-Bus client for KDE's PowerDevil,
+  UPower, logind and the screen-share portal.
+- **[`pipewire`](https://docs.rs/pipewire)** and **[`ash`](https://docs.rs/ash)**:
+  the screen-capture stream and the Vulkan bindings for importing and
+  averaging its frames.
+- **[`ksni`](https://docs.rs/ksni)**: the tray icon.
+- **[`notify`](https://docs.rs/notify)**, **[`memmap2`](https://docs.rs/memmap2)**,
+  **[`flate2`](https://docs.rs/flate2)**, **[`serde`](https://docs.rs/serde)**:
+  config watching, shared memory, the log's compression and its JSON.
+- **[`gpui-kit`](https://crates.io/crates/gpui-kit)**: the GPU-rendered GUI
+  toolkit (gpui and gpui-component) behind the settings window: the
+  sliders, the theme picker, the status bar, the History graph (drawn as paths
+  on the GPU), and live captured-brightness visualizations (the webcam's luma
+  reading as a grayscale bitmap, the mipmap reduction in progress).
 
 Settings are stored as a plain KDE-style config file (`~/.config/nitwitrc`),
-the same format and location KDE apps normally use, so the daemon can watch
-it and apply changes live without restarting.
+the same format and location KDE apps normally use.
 
 ## Status
 
