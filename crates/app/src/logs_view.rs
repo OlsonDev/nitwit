@@ -246,7 +246,9 @@ fn category_color(category: Category, cx: &App) -> Hsla {
         Category::Brightness => cx.theme().warning,
         Category::Settings => cx.theme().info,
         Category::AppState => cx.theme().success,
-        Category::Verbose => cx.theme().muted_foreground,
+        // A fixed violet: no theme color is both distinct from the blue, olive and
+        // yellow-olive chips and legible in light and dark themes alike.
+        Category::Verbose => hsla(263.0 / 360.0, 0.34, 0.55, 1.0),
     }
 }
 
@@ -422,7 +424,8 @@ impl SettingsView {
                                 .gap_1p5()
                                 .child(div().min_w_0().text_ellipsis().child(row.text.clone()))
                                 .children(row.readings.map(|(ambient, screen)| {
-                                    // "(99 <webcam>, 40 <monitor>)", the icons dressed like the
+                                    // "(99 <webcam>  40 <monitor>)", a fixed gap between them like the status
+                                    // bar, the icons dressed like the
                                     // status bar's webcam and monitor readings.
                                     let reading = |value: u8, icon: IconName| {
                                         div()
@@ -438,7 +441,7 @@ impl SettingsView {
                                         .text_color(theme.muted_foreground)
                                         .child("(")
                                         .child(reading(ambient, IconName::Webcam))
-                                        .child(div().pr_1().child(","))
+                                        .child(div().w_3().flex_shrink_0())
                                         .child(reading(screen, IconName::Monitor))
                                         .child(")")
                                 })),

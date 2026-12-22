@@ -1735,7 +1735,7 @@ fn theme_picker_panel(
         ))
         .child(picker_switch(
             "match-switch-thumb-to-slider",
-            "Theme Switches like Sliders",
+            "Theme switches like sliders",
             match_switch_thumb_to_slider.get(),
             true,
             &p,
@@ -2555,6 +2555,11 @@ impl SettingsView {
     fn bar_part(&self, part: BarPart, cx: &mut Context<Self>) -> Stateful<Div> {
         div()
             .id(("bar-part", part as usize))
+            // Parts sit edge to edge and as tall as the zone (see `range_cell`
+            // and `value_cell`), so every point of a zone belongs to one.
+            .h_full()
+            .flex()
+            .items_center()
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 if *hovered && this.bar_hover.get() != Some(part) {
                     this.bar_hover.set(Some(part));
@@ -2585,8 +2590,11 @@ impl SettingsView {
         }
     }
 
-    /// A center cell: "before–after" bias numbers, each its own hover (and,
-    /// on the History tab, toggle) target, then the swatch.
+    /// A center cell: the "before–after" bias numbers, each its own hover (and,
+    /// on the History tab, toggle) target, then the swatch. Together the three
+    /// fill the cell, padding included, with no gaps between them, so the
+    /// pointer is always over one: `edges` says whether the cell sits at the
+    /// zone's left or right end and so also owns the zone's outer margin.
     #[allow(clippy::too_many_arguments)]
     fn range_cell(
         &self,
@@ -2596,43 +2604,44 @@ impl SettingsView {
         dark: bool,
         text: Hsla,
         bar_color: Hsla,
+        edges: (bool, bool),
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (before, after, swatch) = parts;
+        let (left, right) = (if edges.0 { 14.0 } else { 6.0 }, if edges.1 { 14.0 } else { 6.0 });
+        // The widest text sets each number's width; the number sits against
+        // the dash and the blank belongs to the same part.
+        let number = |value: String, widest: &'static str, align_right: bool| {
+            let shown = div().absolute().top_0().when(align_right, |d| d.right_0()).when(!align_right, |d| d.left_0());
+            div()
+                .relative()
+                .child(div().invisible().child(widest))
+                .child(shown.child(value))
+        };
         let first = self
             .bar_toggle(self.bar_part(before, cx), before, cx)
+            .text_xs()
             .text_color(self.bar_color(before, dark, text))
-            .child(format!("{}", pct(fracs.0)));
+            .pl(px(left))
+            .child(number(pct(fracs.0).to_string(), "000", true))
+            .child(div().text_color(hsla(0.0, 0.0, 0.5, 1.0)).child("–"));
         let second = self
             .bar_toggle(self.bar_part(after, cx), after, cx)
+            .text_xs()
             .text_color(self.bar_color(after, dark, text))
-            .child(format!("{}%", pct(fracs.1)));
+            .child(number(format!("{}%", pct(fracs.1)), "000%", false));
         div()
             .flex_shrink_0()
+            .h_full()
             .flex()
             .items_center()
-            .gap_1()
-            .child(
-                div()
-                    .relative()
-                    .text_xs()
-                    .child(div().invisible().child("000–000%"))
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .right_0()
-                            .flex()
-                            .child(first)
-                            .child(div().text_color(hsla(0.0, 0.0, 0.5, 1.0)).child("–"))
-                            .child(second),
-                    ),
-            )
-            .child(self.bar_part(swatch, cx).child(lead.element(bar_color)))
+            .child(first)
+            .child(second)
+            .child(self.bar_part(swatch, cx).pl_1().pr(px(right)).child(lead.element(bar_color)))
     }
 
     /// A right-zone cell: a number and its glyph as one hover (and, on the
-    /// History tab, toggle) target.
+    /// History tab, toggle) target, padded so neighbors touch (see `range_cell`).
     #[allow(clippy::too_many_arguments)]
     fn value_cell(
         &self,
@@ -2643,10 +2652,14 @@ impl SettingsView {
         dark: bool,
         fallback: Hsla,
         bar_color: Hsla,
+        edges: (bool, bool),
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let color = self.bar_color(part, dark, fallback);
+        let (left, right) = (if edges.0 { 14.0 } else { 6.0 }, if edges.1 { 14.0 } else { 6.0 });
         self.bar_toggle(self.bar_part(part, cx), part, cx)
+            .pl(px(left))
+            .pr(px(right))
             .child(status_cell(text, widest, Lead::Icon(icon, color), color, bar_color))
     }
 
@@ -2818,8 +2831,6 @@ impl SettingsView {
                     .id("status-center")
                     .flex()
                     .items_center()
-                    .gap_3()
-                    .px_2()
                     .child(self.range_cell(
                         (BarPart::MaxBefore, BarPart::MaxAfter, BarPart::MaxSwatch),
                         (black_before, black_after),
@@ -2827,6 +2838,7 @@ impl SettingsView {
                         dark_bar,
                         foreground,
                         bar_color,
+                        (true, false),
                         cx,
                     ))
                     .child(self.range_cell(
@@ -2836,6 +2848,7 @@ impl SettingsView {
                         dark_bar,
                         foreground,
                         bar_color,
+                        (false, true),
                         cx,
                     ))
                     .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _, cx| {
@@ -2856,8 +2869,6 @@ impl SettingsView {
                     .id("status-right")
                     .flex()
                     .items_center()
-                    .gap_3()
-                    .px_2()
                     .child(self.value_cell(
                         BarPart::Ambient,
                         if hist { format!("{:.0}%", ambient / 255.0 * 100.0) } else { format!("{ambient:.0}") },
@@ -2866,6 +2877,7 @@ impl SettingsView {
                         dark_bar,
                         muted,
                         bar_color,
+                        (true, false),
                         cx,
                     ))
                     .child(self.value_cell(
@@ -2876,6 +2888,7 @@ impl SettingsView {
                         dark_bar,
                         muted,
                         bar_color,
+                        (false, false),
                         cx,
                     ));
                 if let Some(os) = os {
@@ -2887,6 +2900,7 @@ impl SettingsView {
                         dark_bar,
                         foreground,
                         bar_color,
+                        (false, false),
                         cx,
                     ));
                 }
@@ -2899,6 +2913,7 @@ impl SettingsView {
                         dark_bar,
                         target_color,
                         bar_color,
+                        (false, true),
                         cx,
                     ))
                     .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _, cx| {
