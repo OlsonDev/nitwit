@@ -7,6 +7,7 @@
 //! that channel and opens/raises the window in-process — see `tray.rs` and
 //! `settings_view.rs`.
 
+mod history_view;
 mod logs_view;
 mod settings_view;
 mod theme_prefs;

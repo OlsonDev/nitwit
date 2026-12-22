@@ -1,6 +1,7 @@
 //! The settings window content — gpui-kit port of the old egui sliders.
 //!
-//! A Settings/Logs tab bar; the Logs tab lives in `logs_view`.
+//! A Settings/History/Logs tab bar; the History tab lives in `history_view` and
+//! the Logs tab in `logs_view`.
 //!
 //! The theme picker opens in a sheet from a button beside the Enabled switch.
 //!
@@ -15,6 +16,7 @@ use std::time::Duration;
 use image::Frame;
 
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
+use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::assets::IconName;
@@ -146,6 +148,9 @@ pub struct SettingsView {
     tab: Tab,
     /// The Logs tab's data and filters.
     pub(crate) logs: crate::logs_view::LogsState,
+    pub(crate) history: crate::history_view::HistoryState,
+    /// The History tab's time-span picker.
+    pub(crate) span_select: Entity<SelectState<Vec<&'static str>>>,
     daemon_running: bool,
     /// Set when the Start button launches the daemon, until it shows up in
     /// `/proc` (or this deadline passes).
@@ -275,6 +280,29 @@ impl SettingsView {
             }
         }));
 
+        let span_select = cx.new(|cx| {
+            SelectState::new(
+                vec!["Live", "1 hour", "24 hours", "Fit day", "Fit visited"],
+                Some(gpui_kit::component::IndexPath::new(0)),
+                window,
+                cx,
+            )
+        });
+        subscriptions.push(cx.subscribe(&span_select, |this, _state, event: &SelectEvent<Vec<&'static str>>, cx| {
+            let SelectEvent::Confirm(Some(choice)) = event else {
+                return;
+            };
+            let span = match *choice {
+                "Live" => crate::history_view::Span::Live,
+                "1 hour" => crate::history_view::Span::Hour,
+                "24 hours" => crate::history_view::Span::Day,
+                "Fit day" => crate::history_view::Span::Fit,
+                _ => crate::history_view::Span::FitVisited,
+            };
+            this.history.set_span(span);
+            cx.notify();
+        }));
+
         let saved_prefs = crate::theme_prefs::get(cx);
         let match_switch_thumb_to_slider =
             Rc::new(Cell::new(saved_prefs.match_switch_thumb_to_slider));
@@ -363,6 +391,8 @@ impl SettingsView {
             match_switch_thumb_to_slider,
             tab: Tab::Settings,
             logs: crate::logs_view::LogsState::new(),
+            history: crate::history_view::HistoryState::new(),
+            span_select,
             daemon_running: daemon_is_running(),
             starting_until: None,
             ambient_luma: None,
@@ -464,6 +494,12 @@ impl SettingsView {
                         }
                         if view.tab == Tab::Logs && view.poll_ticks % LOG_REFRESH_EVERY == 0 {
                             changed |= view.logs.refresh();
+                        }
+                        if view.tab == Tab::History && view.history.blinking() {
+                            changed = true;
+                        }
+                        if view.tab == Tab::History && view.poll_ticks % LOG_REFRESH_EVERY == 0 {
+                            changed |= view.history.refresh();
                         }
                         if view.starting_until.is_some_and(|t| {
                             view.daemon_running || std::time::Instant::now() > t
@@ -1751,6 +1787,7 @@ const TAB_BAR_HEIGHT: Pixels = px(44.0);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Settings,
+    History,
     Logs,
 }
 
@@ -2223,6 +2260,9 @@ impl SettingsView {
                     if tab == Tab::Logs {
                         this.open_logs_tab();
                     }
+                    if tab == Tab::History {
+                        this.open_history_tab();
+                    }
                     cx.notify();
                 }))
                 .child(label)
@@ -2238,6 +2278,7 @@ impl SettingsView {
             .border_color(cx.theme().border)
             .bg(bar_bg)
             .child(tab_button("tab-settings", "Settings", Tab::Settings, cx))
+            .child(tab_button("tab-history", "History", Tab::History, cx))
             .child(tab_button("tab-logs", "Logs", Tab::Logs, cx))
             .child(
                 div()
@@ -2623,6 +2664,9 @@ impl Render for SettingsView {
                 placeholder_bg,
             ))),
             )
+            .when(self.tab == Tab::History, |content| {
+                content.child(self.history_tab(window, cx))
+            })
             .when(self.tab == Tab::Logs, |content| {
                 content.child(self.logs_tab(cx))
             }),
