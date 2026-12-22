@@ -1754,6 +1754,41 @@ enum Tab {
 /// `/proc` (about once a second).
 const DAEMON_CHECK_EVERY: u32 = 7;
 
+/// Starts a daemon in its own systemd scope, `app-nitwit\x2ddaemon-<n>.scope`.
+///
+/// The screen-share portal decides which application is asking from the
+/// requester's cgroup, so a daemon that inherits its parent's scope (VS Code's,
+/// say, when the app was launched from its terminal) is shown to the user as
+/// that program, and its saved permission and restore token are filed under it.
+/// A scope of its own makes the daemon "nitwit-daemon" no matter who started
+/// it. Falls back to a plain spawn if `systemd-run` isn't available.
+fn spawn_daemon() -> std::io::Result<std::process::Child> {
+    use std::process::{Command, Stdio};
+    let unit = format!(
+        "app-nitwit\\x2ddaemon-{}.scope",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    );
+    let scoped = Command::new("systemd-run")
+        .args(["--user", "--scope", "--quiet", "--collect", "--slice=app.slice"])
+        .arg(format!("--unit={unit}"))
+        .args(["--", "nitwit-daemon"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    match scoped {
+        Ok(child) => Ok(child),
+        Err(_) => Command::new("nitwit-daemon")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn(),
+    }
+}
+
 /// Stops every `nitwit-daemon` (continuing it first — a SIGSTOPped process
 /// never acts on SIGTERM), then starts exactly one fresh one. Blocks for up
 /// to a few seconds, so call it off the UI thread.
@@ -1786,12 +1821,7 @@ fn restart_daemon() {
             wait_gone(Duration::from_secs(2));
         }
     }
-    match std::process::Command::new("nitwit-daemon")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
+    match spawn_daemon() {
         // Reap it when it eventually exits, rather than leaving a zombie.
         Ok(mut child) => {
             std::thread::spawn(move || {
