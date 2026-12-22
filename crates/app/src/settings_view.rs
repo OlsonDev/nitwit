@@ -1,8 +1,6 @@
 //! The settings window content — gpui-kit port of the old egui sliders.
 //!
-//! A Settings/Logs tab bar (the Logs tab is a placeholder: it depends on
-//! structured daemon logging that doesn't exist yet and is deliberately
-//! deferred).
+//! A Settings/Logs tab bar; the Logs tab lives in `logs_view`.
 //!
 //! The theme picker opens in a sheet from a button beside the Enabled switch.
 //!
@@ -146,6 +144,8 @@ pub struct SettingsView {
     match_switch_thumb_to_slider: Rc<Cell<bool>>,
 
     tab: Tab,
+    /// The Logs tab's data and filters.
+    pub(crate) logs: crate::logs_view::LogsState,
     daemon_running: bool,
     /// Set when the Start button launches the daemon, until it shows up in
     /// `/proc` (or this deadline passes).
@@ -362,6 +362,7 @@ impl SettingsView {
             use_titlebar_bg: saved_prefs.use_titlebar_bg,
             match_switch_thumb_to_slider,
             tab: Tab::Settings,
+            logs: crate::logs_view::LogsState::new(),
             daemon_running: daemon_is_running(),
             starting_until: None,
             ambient_luma: None,
@@ -460,6 +461,9 @@ impl SettingsView {
                             let running = daemon_is_running();
                             changed |= running != view.daemon_running;
                             view.daemon_running = running;
+                        }
+                        if view.tab == Tab::Logs && view.poll_ticks % LOG_REFRESH_EVERY == 0 {
+                            changed |= view.logs.refresh();
                         }
                         if view.starting_until.is_some_and(|t| {
                             view.daemon_running || std::time::Instant::now() > t
@@ -1754,6 +1758,10 @@ enum Tab {
 /// `/proc` (about once a second).
 const DAEMON_CHECK_EVERY: u32 = 7;
 
+/// How many `POLL_INTERVAL`s between reads of the log files while the Logs
+/// tab is open (about once a second).
+const LOG_REFRESH_EVERY: u32 = 7;
+
 /// Starts a daemon in its own systemd scope, `app-nitwit\x2ddaemon-<n>.scope`.
 ///
 /// The screen-share portal decides which application is asking from the
@@ -2212,6 +2220,9 @@ impl SettingsView {
                 .when(!active, |d| d.text_color(cx.theme().muted_foreground))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.tab = tab;
+                    if tab == Tab::Logs {
+                        this.open_logs_tab();
+                    }
                     cx.notify();
                 }))
                 .child(label)
@@ -2613,14 +2624,7 @@ impl Render for SettingsView {
             ))),
             )
             .when(self.tab == Tab::Logs, |content| {
-                content.child(
-                    div()
-                        .size_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child("TODO: Implement this."),
-                )
+                content.child(self.logs_tab(cx))
             }),
         )
         .child(self.status_bar(cx))
