@@ -186,9 +186,15 @@ impl EventData {
             ScreenFormatUnhandled { format } => {
                 format!("Unhandled screen format {format}")
             }
-            Error { source, message } => format!("{source}: {message}"),
+            Error { source, message } => format!("{}: {message}", capitalized(source)),
         }
     }
+}
+
+/// `power` as `Power`, `app link` as `App link`.
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
 }
 
 /// One line of `events.jsonl`.
@@ -1039,6 +1045,9 @@ mod tests {
             old: "x".into(),
             new: new.into(),
         };
+        let error = |source: &str| EventData::Error { source: source.into(), message: "boom".into() };
+        assert_eq!(error("power").describe(), "Power: boom");
+        assert_eq!(error("app link").describe(), "App link: boom");
         assert_eq!(enabled("true").describe(), "Enabled");
         assert_eq!(enabled("false").describe(), "Disabled");
         assert_eq!(got[0].data.category(), Category::Settings);

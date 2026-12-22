@@ -10,7 +10,9 @@
 
 use std::rc::Rc;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -27,6 +29,59 @@ const HISTORY_MS: i64 = 24 * 3_600_000;
 
 /// Percentage points the applied brightness must move to earn a feed line.
 const BRIGHTNESS_STEP: i32 = 2;
+
+/// Consecutive readings that must differ by no more than [`SETTLED_WITHIN`]
+/// points for a ramp to count as finished.
+const SETTLED_READINGS: usize = 3;
+const SETTLED_WITHIN: f64 = 0.3;
+
+/// One feed line per brightness change: from the last level logged to the
+/// level the panel settles at once the smoothing has finished its ramp,
+/// stamped when the ramp began. A change smaller than [`BRIGHTNESS_STEP`]
+/// points (sensor noise) earns no line, and neither does a ramp still under
+/// way at the end of the data.
+fn brightness_rows(samples: &[Sample]) -> Vec<FeedRow> {
+    let mut rows = Vec::new();
+    let mut last: Option<i32> = None;
+    // When the level first strayed a point from `last`.
+    let mut began: Option<i64> = None;
+    let mut steady = 0;
+    let mut previous = f64::NAN;
+    for s in samples {
+        let exact = s.applied_frac() * 100.0;
+        let pct = exact.round() as i32;
+        steady = if (exact - previous).abs() <= SETTLED_WITHIN { steady + 1 } else { 0 };
+        previous = exact;
+        let Some(prev) = last else {
+            rows.push(FeedRow {
+                t: s.t_ms,
+                category: Category::Brightness,
+                error: false,
+                text: format!("Brightness {pct}%"),
+                readings: Some((s.ambient, s.content)),
+            });
+            last = Some(pct);
+            continue;
+        };
+        if (exact - f64::from(prev)).abs() >= 1.0 {
+            began.get_or_insert(s.t_ms);
+        } else {
+            began = None;
+        }
+        if steady >= SETTLED_READINGS && (pct - prev).abs() >= BRIGHTNESS_STEP {
+            rows.push(FeedRow {
+                t: began.unwrap_or(s.t_ms),
+                category: Category::Brightness,
+                error: false,
+                text: format!("Brightness {prev}% → {pct}%"),
+                readings: Some((s.ambient, s.content)),
+            });
+            last = Some(pct);
+            began = None;
+        }
+    }
+    rows
+}
 
 pub(crate) const ROW_HEIGHT: Pixels = px(28.0);
 /// Fixed so toggling a chip never reflows the row; sized for the longest
@@ -70,6 +125,9 @@ struct FeedRow {
     category: Category,
     error: bool,
     text: String,
+    /// A brightness line's webcam and screen content luma, drawn after the
+    /// text as icons with their numbers.
+    readings: Option<(u8, u8)>,
 }
 
 pub struct LogsState {
@@ -160,31 +218,12 @@ impl LogsState {
                 category: e.data.category(),
                 error: e.lvl == Level::Error,
                 text: e.data.describe(),
+                readings: None,
             })
             .collect();
 
-        // A line each time the applied brightness has moved by
-        // `BRIGHTNESS_STEP` points since the last line (smaller wobble, from
-        // sensor noise, would drown out everything else).
         if f.brightness && !f.errors_only {
-            let mut last: Option<i32> = None;
-            for s in &self.samples {
-                let pct = (s.applied_frac() * 100.0).round() as i32;
-                if last.is_none_or(|prev| (pct - prev).abs() >= BRIGHTNESS_STEP) {
-                    let text = match last {
-                        Some(prev) => format!(
-                            "Brightness {prev}% → {pct}%  (ambient {}, content {})",
-                            s.ambient, s.content
-                        ),
-                        None => format!(
-                            "Brightness {pct}%  (ambient {}, content {})",
-                            s.ambient, s.content
-                        ),
-                    };
-                    rows.push(FeedRow { t: s.t_ms, category: Category::Brightness, error: false, text });
-                    last = Some(pct);
-                }
-            }
+            rows.extend(brightness_rows(&self.samples));
         }
 
         rows.sort_by_key(|r| std::cmp::Reverse(r.t));
@@ -378,8 +417,31 @@ impl SettingsView {
                                 .min_w_0()
                                 .overflow_x_hidden()
                                 .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(row.text.clone()),
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(div().min_w_0().text_ellipsis().child(row.text.clone()))
+                                .children(row.readings.map(|(ambient, screen)| {
+                                    // "(99 <webcam>, 40 <monitor>)", the icons dressed like the
+                                    // status bar's webcam and monitor readings.
+                                    let reading = |value: u8, icon: IconName| {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(value.to_string())
+                                            .child(Icon::new(icon).small().text_color(theme.muted_foreground))
+                                    };
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .text_color(theme.muted_foreground)
+                                        .child("(")
+                                        .child(reading(ambient, IconName::Webcam))
+                                        .child(div().pr_1().child(","))
+                                        .child(reading(screen, IconName::Monitor))
+                                        .child(")")
+                                })),
                         )
                 })
                 .collect()
@@ -387,5 +449,42 @@ impl SettingsView {
         .track_scroll(&self.logs.feed_scroll)
         .size_full()
         .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(i: i64, frac: f64) -> Sample {
+        Sample {
+            t_ms: i * 5_000,
+            ambient: 100,
+            content: 30,
+            target_pm: 0,
+            applied: (frac * 10_000.0).round() as u32,
+            max: 10_000,
+            cfg_min_pm: 500,
+            cfg_max_pm: 1000,
+            cfg_bias_pm: 900,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_ramp_is_one_line_stamped_when_it_began() {
+        // 80% for a while, a ramp down to 60%, then steady.
+        let levels = [80.0, 80.0, 80.0, 80.0, 74.0, 68.0, 64.0, 62.0, 61.0, 60.4, 60.2, 60.1, 60.1, 60.1, 60.1];
+        let samples: Vec<_> = levels.iter().enumerate().map(|(i, l)| sample(i as i64, l / 100.0)).collect();
+        let rows = brightness_rows(&samples);
+        let texts: Vec<_> = rows.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts, ["Brightness 80%", "Brightness 80% → 60%"]);
+        assert_eq!(rows[1].t, 4 * 5_000);
+    }
+
+    #[::core::prelude::v1::test]
+    fn wobble_under_the_step_earns_no_line() {
+        let levels = [80.0, 80.4, 79.6, 80.3, 79.9, 80.2, 80.0, 79.8];
+        let samples: Vec<_> = levels.iter().enumerate().map(|(i, l)| sample(i as i64, l / 100.0)).collect();
+        assert_eq!(brightness_rows(&samples).len(), 1);
     }
 }
