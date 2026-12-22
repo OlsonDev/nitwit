@@ -110,6 +110,17 @@ impl Config {
         })
     }
 
+    /// True if the config file parses and has its `[General]` section, i.e.
+    /// isn't caught empty mid-rewrite.
+    fn file_is_complete() -> bool {
+        let Ok(path) = Self::path() else {
+            return false;
+        };
+        Ini::load_from_file(&path)
+            .ok()
+            .is_some_and(|ini| ini.section(Some(SECTION)).is_some())
+    }
+
     /// Writes the config back out, e.g. after the tray or app window changes a
     /// slider. The daemon picks this up via `watch` rather than polling.
     pub fn save(&self) -> Result<()> {
@@ -163,11 +174,21 @@ impl Config {
         watcher.watch(&path, RecursiveMode::NonRecursive)?;
 
         let handle = std::thread::spawn(move || {
-            for event in rx {
-                if event.is_ok() {
-                    if let Ok(cfg) = Config::load() {
-                        on_change(cfg);
-                    }
+            while let Ok(event) = rx.recv() {
+                if event.is_err() {
+                    continue;
+                }
+                // `save` truncates and rewrites the file, so one save is
+                // several events, and the first can arrive while the file is
+                // empty. Let the burst settle, and skip a file that is still
+                // empty rather than load it as all defaults
+                // (which would briefly reset every setting).
+                while rx.recv_timeout(std::time::Duration::from_millis(60)).is_ok() {}
+                if !Self::file_is_complete() {
+                    continue;
+                }
+                if let Ok(cfg) = Config::load() {
+                    on_change(cfg);
                 }
             }
         });
