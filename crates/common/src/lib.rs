@@ -11,6 +11,8 @@ use anyhow::{Context, Result};
 use ini::Ini;
 
 pub mod captured_brightness_shm;
+pub mod live_samples;
+pub mod log;
 
 /// All the user-tunable knobs, plus the fixed timing constants that aren't
 /// meant to be user-facing (yet) but live here so every binary agrees on them.
@@ -56,6 +58,42 @@ impl Default for Config {
 const SECTION: &str = "General";
 
 impl Config {
+    /// Every setting as `(config-file key, value as text)`, in file order.
+    pub fn settings(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("enabled", self.enabled.to_string()),
+            ("min_brightness_frac", self.min_brightness_frac.to_string()),
+            ("max_brightness_frac", self.max_brightness_frac.to_string()),
+            ("bias", self.bias.to_string()),
+            ("ema_alpha", self.ema_alpha.to_string()),
+            ("ac_interval_ms", self.ac_interval_ms.to_string()),
+            (
+                "battery_interval_normal_ms",
+                self.battery_interval_normal_ms.to_string(),
+            ),
+            (
+                "battery_interval_low_ms",
+                self.battery_interval_low_ms.to_string(),
+            ),
+            ("battery_low_pct", self.battery_low_pct.to_string()),
+            (
+                "low_battery_sleep_pct",
+                self.low_battery_sleep_pct.to_string(),
+            ),
+            ("resume_pct", self.resume_pct.to_string()),
+        ]
+    }
+
+    /// The settings that differ from `old`, as `(key, old value, new value)`.
+    pub fn changes_from(&self, old: &Config) -> Vec<(&'static str, String, String)> {
+        old.settings()
+            .into_iter()
+            .zip(self.settings())
+            .filter(|((_, a), (_, b))| a != b)
+            .map(|((key, a), (_, b))| (key, a, b))
+            .collect()
+    }
+
     /// `~/.config/nitwitrc`, matching KDE's own config-file convention.
     pub fn path() -> Result<PathBuf> {
         let dir = dirs::config_dir().context("no config dir (HOME/XDG_CONFIG_HOME unset)")?;

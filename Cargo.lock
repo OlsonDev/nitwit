@@ -4521,9 +4521,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "dirs 5.0.1",
+ "flate2",
+ "libc",
  "memmap2",
  "notify 6.1.1",
  "rust-ini",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
