@@ -115,6 +115,16 @@ impl LiveScreenCapture {
     }
 }
 
+/// `DRM_FORMAT_MOD_LINEAR`: rows one after another, no tiling or compression.
+const DRM_FORMAT_MOD_LINEAR: i64 = 0;
+
+/// The stream formats we accept. Frames are offered with an explicit LINEAR
+/// modifier, not the implicit one (`DRM_FORMAT_MOD_INVALID`): with an implicit
+/// modifier the compositor may hand over a buffer in whatever layout its GPU
+/// driver prefers (tiled or compressed after a Mesa/KWin update, say), which
+/// the Vulkan import cannot know and reads as scrambled rows. LINEAR is
+/// something every GPU can render to and import, and the stride in the
+/// buffer's chunk is then exactly the layout.
 fn video_format_offer(with_dmabuf_modifier: bool) -> Object {
     let mut obj = object!(
         spa::utils::SpaTypes::ObjectParamFormat,
@@ -172,8 +182,8 @@ fn video_format_offer(with_dmabuf_modifier: bool) -> Object {
             value: spa::pod::Value::Choice(spa::pod::ChoiceValue::Long(Choice(
                 ChoiceFlags::empty(),
                 ChoiceEnum::Enum {
-                    default: DRM_FORMAT_MOD_INVALID,
-                    alternatives: vec![DRM_FORMAT_MOD_INVALID],
+                    default: DRM_FORMAT_MOD_LINEAR,
+                    alternatives: vec![DRM_FORMAT_MOD_LINEAR],
                 },
             ))),
         });
@@ -1291,14 +1301,15 @@ fn import_dmabuf(
     pipeline: &MipPipeline,
     fd: RawFd,
     offset: u32,
-    size: u32,
+    _size: u32,
     stride: i32,
     modifier: u64,
 ) -> Result<(vk::Image, vk::DeviceMemory)> {
     let device = &gpu.device;
     let plane_layout = vk::SubresourceLayout::default()
         .offset(offset as u64)
-        .size(size as u64)
+        // Must be zero for an explicit layout (VUID-VkImageDrmFormatModifierExplicitCreateInfoEXT).
+        .size(0)
         .row_pitch(stride as u64);
     let is_explicit_modifier = modifier != DRM_FORMAT_MOD_INVALID as u64;
     let mut drm_modifier_info = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
