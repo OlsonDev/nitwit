@@ -111,18 +111,28 @@ titlebar.
 
 ### The tray
 
-A tray icon (part of [`nitwit-app`](crates/app)) sits alongside the usual system
-tray icons for quick access to Enabled, the brightness bias and the brightness
-range, without opening the full window. Hover it for the current state and a
-legend, or right-click for quick brightness-bias jumps in either direction.
-Scrolling over the icon adjusts the bias, Ctrl+scroll the maximum brightness
-and Alt+scroll the minimum, one step of 0.01 or 1% per wheel notch; none of
-them do anything while Nitwit is disabled. The tray protocol doesn't say which keys are held,
-so Nitwit asks XWayland; if Plasma's legacy X11 app support is set not to pass
-modifier keys on, every scroll adjusts the bias.
+A tray icon (part of [`nitwit-app`](crates/app)) sits alongside the other system
+tray icons for quick control without opening the full window. Hover it to see
+whether Nitwit is enabled, the bias, the brightness range and what scrolling
+does. Left-click it to open the window, or right-click for Enabled and quick
+bias jumps in either direction. An open window follows along with whatever you
+change from the tray.
+
+| Over the tray icon | Adjusts | Per wheel notch |
+|---|---|---|
+| Scroll | Bias | 0.01 |
+| Ctrl + Scroll | Maximum brightness | 1% |
+| Alt + Scroll | Minimum brightness | 1% |
+
+While Nitwit is disabled the tooltip just says so, and scrolling changes
+nothing.
+
+The tray protocol doesn't say which keys are held, so Nitwit asks XWayland. If
+Plasma's legacy X11 app support is set not to pass modifier keys on, every
+scroll adjusts the bias.
 
 <p align="center">
-  <img src="assets/screenshots/tray-tooltip.png" alt="Hovering the Nitwit tray icon, a gradient-filled lightbulb-with-a-brain, shows a tooltip: Nitwit, Enabled — Bias 0.90" height="120" />
+  <img src="assets/screenshots/tray-tooltip.png" alt="The Nitwit tooltip above its tray icon, a gradient-filled lightbulb-with-a-brain: Enabled, Bias 1.00 and Brightness range 50–100%, then in gray what Scroll, Ctrl + Scroll and Alt + Scroll adjust" width="300" />
 </p>
 <p align="center">
   <img src="assets/screenshots/tray-menu.png" alt="Right-clicking the tray icon opens a menu with Open Nitwit, the current bias, Reset to default, and Brighter/Dimmer submenus of quick jump targets — Dimmer is expanded here" width="320" />
@@ -239,8 +249,9 @@ accept loop on either side:
   battery state; logind's `PrepareForSleep` to reconnect the screen capture
   after a suspend (a resume is known to break the portal session); and the
   portal's `CreateSession`, `SelectSources` and `Start` requests.
-- **inotify** (`notify`) on `~/.config/nitwitrc`, so a slider moved in the app
-  or the tray reaches the daemon without restarting it. A save is several
+- **inotify** (`notify`) on `~/.config/nitwitrc`, so a setting changed in the app
+  or the tray reaches the daemon, and one changed in the tray reaches an open
+  window, without restarting anything. A save is several
   events, so the watcher waits for the burst to settle and ignores a
   half-written file.
 - The app is **single-instance** over a Unix socket in `$XDG_RUNTIME_DIR`: a
