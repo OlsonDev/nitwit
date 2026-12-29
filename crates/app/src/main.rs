@@ -9,6 +9,7 @@
 
 mod history_view;
 mod logs_view;
+mod modifiers;
 mod settings_view;
 mod theme_prefs;
 mod tray;
@@ -177,6 +178,7 @@ fn main() {
     let tray_service = ksni::TrayService::new(tray::NitwitTray {
         config,
         show_tx: show_tx.clone(),
+        scroll_remainder: 0,
     });
     let tray_handle = tray_service.handle();
     tray_service.spawn();

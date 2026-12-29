@@ -112,9 +112,14 @@ titlebar.
 ### The tray
 
 A tray icon (part of [`nitwit-app`](crates/app)) sits alongside the usual system
-tray icons for quick access to Enabled and the brightness bias, without
-opening the full window — hover it for the current state, or right-click for
-quick brightness-bias jumps in either direction:
+tray icons for quick access to Enabled, the brightness bias and the brightness
+range, without opening the full window. Hover it for the current state and a
+legend, or right-click for quick brightness-bias jumps in either direction.
+Scrolling over the icon adjusts the bias, Ctrl+scroll the maximum brightness
+and Alt+scroll the minimum, one step of 0.01 or 1% per wheel notch; none of
+them do anything while Nitwit is disabled. The tray protocol doesn't say which keys are held,
+so Nitwit asks XWayland; if Plasma's legacy X11 app support is set not to pass
+modifier keys on, every scroll adjusts the bias.
 
 <p align="center">
   <img src="assets/screenshots/tray-tooltip.png" alt="Hovering the Nitwit tray icon, a gradient-filled lightbulb-with-a-brain, shows a tooltip: Nitwit, Enabled — Bias 0.90" height="120" />

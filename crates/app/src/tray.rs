@@ -13,6 +13,8 @@ use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
 use ksni::{Icon, MenuItem, ToolTip, Tray};
 use nitwit_common::Config;
 
+use crate::modifiers;
+
 /// Bias range for the right-click "Bias" submenu — matches the app window's
 /// bias slider (0.2..=1.5, 1.0 = normal).
 const BIAS_MIN: f64 = 0.2;
@@ -23,6 +25,14 @@ const BIAS_COARSE_STEP: f64 = 0.1;
 const BIAS_FINE_STEP: f64 = 0.02;
 /// How far on either side of the current bias the fine-step cluster reaches.
 const BIAS_NEAR_SPAN: f64 = 0.1;
+/// What one wheel notch over the icon moves the minimum or maximum by.
+const BRIGHTNESS_STEP: f64 = 0.01;
+/// What one wheel notch over the icon moves the bias by.
+const BIAS_SCROLL_STEP: f64 = 0.01;
+/// The scroll delta of one wheel notch; touchpads send fractions of it.
+const NOTCH: i32 = 120;
+/// Readable on both light and dark tooltips.
+const LEGEND_COLOR: &str = "#888888";
 
 /// Sizes the bundled tray icon is pre-rasterized at (see `assets/icons/`) —
 /// the host picks whichever best matches the panel's icon slot.
@@ -55,6 +65,8 @@ fn build_icons() -> Vec<Icon> {
 pub struct NitwitTray {
     pub config: Config,
     pub show_tx: Sender<()>,
+    /// Scroll delta received that hasn't added up to a whole notch yet.
+    pub scroll_remainder: i32,
 }
 
 impl Tray for NitwitTray {
@@ -80,15 +92,60 @@ impl Tray for NitwitTray {
     }
 
     fn tool_tip(&self) -> ToolTip {
+        // Plasma cuts the description off after 8 lines.
+        let description = if self.config.enabled {
+            let legend = [
+                "Scroll: Bias",
+                "Ctrl + Scroll: Max brightness",
+                "Alt + Scroll: Min brightness",
+            ];
+            format!(
+                "Enabled<br>Bias {:.2}<br>Brightness range {:.0}–{:.0}%<br><br>\
+                 <font color='{LEGEND_COLOR}'>{}</font>",
+                self.config.bias,
+                self.config.min_brightness_frac * 100.0,
+                self.config.max_brightness_frac * 100.0,
+                legend.join("<br>")
+            )
+        } else {
+            "Disabled".into()
+        };
         ToolTip {
             title: "Nitwit".into(),
-            description: if self.config.enabled {
-                format!("Enabled — Bias {:.2}", self.config.bias)
-            } else {
-                "Disabled".into()
-            },
+            description,
             ..Default::default()
         }
+    }
+
+    fn scroll(&mut self, delta: i32, dir: &str) {
+        if !self.config.enabled {
+            return;
+        }
+        let held = modifiers::held();
+        // Qt turns Alt+wheel into a horizontal scroll; any other horizontal
+        // scroll is ignored.
+        if dir.eq_ignore_ascii_case("horizontal") && !held.alt {
+            return;
+        }
+        self.scroll_remainder += delta;
+        let notches = self.scroll_remainder / NOTCH;
+        self.scroll_remainder %= NOTCH;
+        if notches == 0 {
+            return;
+        }
+        let notches = f64::from(notches);
+        let config = &mut self.config;
+        if held.ctrl {
+            let max = step_percent(config.max_brightness_frac, notches);
+            config.max_brightness_frac = max.clamp(config.min_brightness_frac.min(1.0), 1.0);
+        } else if held.alt {
+            let min = step_percent(config.min_brightness_frac, notches);
+            config.min_brightness_frac = min.clamp(0.0, config.max_brightness_frac.max(0.0));
+        } else {
+            let bias = config.bias + notches * BIAS_SCROLL_STEP;
+            return set_bias(self, bias);
+        }
+        save(&self.config);
     }
 
     /// Primary activation — a single left click on most trays (confirmed
@@ -129,9 +186,7 @@ impl Tray for NitwitTray {
                 checked: self.config.enabled,
                 activate: Box::new(|this: &mut NitwitTray| {
                     this.config.enabled = !this.config.enabled;
-                    if let Err(e) = this.config.save() {
-                        eprintln!("nitwit-app: tray failed to save config: {e:#}");
-                    }
+                    save(&this.config);
                 }),
                 ..Default::default()
             }
@@ -146,14 +201,23 @@ impl Tray for NitwitTray {
     }
 }
 
-/// Sets `bias` to an absolute value, clamped and rounded to the fine grid
+/// Sets `bias` to an absolute value, clamped and rounded to the scroll grid
 /// (plain float arithmetic would otherwise drift, e.g. 0.30000000000000004).
 fn set_bias(this: &mut NitwitTray, value: f64) {
-    let rounded = (value / BIAS_FINE_STEP).round() * BIAS_FINE_STEP;
+    let rounded = (value / BIAS_SCROLL_STEP).round() * BIAS_SCROLL_STEP;
     this.config.bias = rounded.clamp(BIAS_MIN, BIAS_MAX);
-    if let Err(e) = this.config.save() {
+    save(&this.config);
+}
+
+fn save(config: &Config) {
+    if let Err(e) = config.save() {
         eprintln!("nitwit-app: tray failed to save config: {e:#}");
     }
+}
+
+/// `frac` moved by `notches` brightness steps, kept on whole percents.
+fn step_percent(frac: f64, notches: f64) -> f64 {
+    ((frac + notches * BRIGHTNESS_STEP) * 100.0).round() / 100.0
 }
 
 #[derive(Clone, Copy)]

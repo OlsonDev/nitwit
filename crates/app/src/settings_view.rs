@@ -30,7 +30,7 @@ use crate::history_view::Series;
 use gpui_kit::base::{Disableable, SliderIndicator, SliderThumb, SliderTrack};
 
 use nitwit_common::captured_brightness_shm::CapturedBrightnessShm;
-use nitwit_common::{target_fraction, Config, GrayThumb};
+use nitwit_common::{target_fraction, Config, ConfigWatcher, GrayThumb};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
 
@@ -169,6 +169,9 @@ pub struct SettingsView {
     brightness_listener_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
 
     _subscriptions: Vec<Subscription>,
+    /// Reports settings saved by the tray (or by hand) while the window is
+    /// open; `None` if the file couldn't be watched.
+    _config_watcher: Option<ConfigWatcher>,
 }
 
 impl SettingsView {
@@ -405,6 +408,7 @@ impl SettingsView {
             poll_ticks: 0,
             brightness_listener_active: listener_active,
             _subscriptions: subscriptions,
+            _config_watcher: None,
         };
         // Closing the window now actually exits the process, so a reconnect
         // on the next launch needs this to pick back up where the last one
@@ -413,7 +417,6 @@ impl SettingsView {
             view.set_connected(true);
         }
 
-        let _ = window;
         // A keystroke observer rather than an `on_key_down` on some element:
         // it fires for every keystroke in the window no matter what has
         // focus — including while the theme sheet (which lives outside this
@@ -443,6 +446,7 @@ impl SettingsView {
         })
         .detach();
         Self::spawn_poll(cx);
+        view._config_watcher = Self::follow_config(window, cx);
         view
     }
 
@@ -450,6 +454,54 @@ impl SettingsView {
         if let Err(e) = self.config.save() {
             eprintln!("nitwit-app: failed to save config: {e:#}");
         }
+    }
+
+    /// Keeps the window in step with the config file.
+    fn follow_config(window: &mut Window, cx: &mut Context<Self>) -> Option<ConfigWatcher> {
+        use futures::StreamExt;
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let watcher = Config::watch(move |config| {
+            let _ = tx.unbounded_send(config);
+        })
+        .map_err(|e| eprintln!("nitwit-app: not following config changes: {e:#}"))
+        .ok()?;
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(config) = rx.next().await {
+                let applied = this.update_in(cx, |view, window, cx| {
+                    view.apply_config(config, window, cx);
+                });
+                if applied.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Some(watcher)
+    }
+
+    /// Shows settings that were saved elsewhere, and keeps them so that this
+    /// window's next save doesn't write the old ones back.
+    fn apply_config(&mut self, config: Config, window: &mut Window, cx: &mut Context<Self>) {
+        if config == self.config {
+            return; // our own save coming back
+        }
+        let range = (
+            (config.min_brightness_frac * 100.0) as f32,
+            (config.max_brightness_frac * 100.0) as f32,
+        );
+        self.brightness_range
+            .update(cx, |slider, cx| slider.set_value(range, window, cx));
+        for (slider, value) in [
+            (&self.bias, config.bias),
+            (&self.smoothing, config.ema_alpha),
+            (&self.battery_throttle, config.battery_low_pct),
+            (&self.battery_sleep, config.low_battery_sleep_pct),
+            (&self.battery_resume, config.resume_pct),
+        ] {
+            slider.update(cx, |slider, cx| slider.set_value(value as f32, window, cx));
+        }
+        self.config = config;
+        cx.notify();
     }
 
     fn set_connected(&mut self, connected: bool) {

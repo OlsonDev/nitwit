@@ -4512,6 +4512,7 @@ dependencies = [
  "image",
  "ksni",
  "nitwit-common",
+ "x11rb",
  "zbus 4.4.0",
 ]
 
