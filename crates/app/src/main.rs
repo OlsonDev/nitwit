@@ -9,6 +9,7 @@
 
 mod curve_view;
 mod devices_view;
+mod fonts;
 mod history_view;
 mod logs_view;
 mod modifiers;
@@ -236,6 +237,7 @@ fn main() {
             let prefs = theme_prefs::init(cx);
             let theme_follows_system =
                 Rc::new(Cell::new(settings_view::apply_saved_theme(&prefs, cx)));
+            fonts::init(cx);
             spawn_show_channel_pump(cx, show_rx, handle_cell, theme_follows_system);
         });
 }

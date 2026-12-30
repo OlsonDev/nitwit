@@ -3,7 +3,8 @@
 //! A Brightness/Battery/History/Logs/Devices tab bar; the History tab lives in
 //! `history_view`, the Logs tab in `logs_view` and Devices in `devices_view`.
 //!
-//! The theme picker opens in a sheet from a button beside the Enabled switch.
+//! The theme picker, with its Theme and Fonts tabs, opens in a sheet from a
+//! button beside the Enabled switch.
 //!
 //! A status bar along the bottom, on every tab, shows the daemon's state and
 //! live brightness figures.
@@ -16,6 +17,7 @@ use std::time::Duration;
 use image::Frame;
 
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
@@ -31,6 +33,7 @@ use crate::curve_view::{
     ROW_GAP as CURVE_ROW_GAP,
 };
 use crate::history_view::Series;
+use crate::theme_prefs::FontSource;
 use gpui_kit::base::{Disableable, SliderIndicator, SliderThumb, SliderTrack};
 
 use nitwit_common::captured_brightness_shm::{CapturedBrightnessShm, MAX_THUMBS};
@@ -174,6 +177,13 @@ pub struct SettingsView {
     /// frames, so a fresh one each render would forget it immediately.
     theme_picker_focus: FocusHandle,
     theme_scroll: ScrollHandle,
+    /// The picker's Fonts tab: whether it is showing, and, for the Custom
+    /// source, which of the two families its list is picking, the list's
+    /// search box and its scroll position.
+    picker_on_fonts: bool,
+    picking_mono: bool,
+    font_search: Entity<InputState>,
+    font_scroll: ScrollHandle,
     /// Whether the picker's "System" entry is in effect: the active theme
     /// tracks the desktop's own light/dark preference live (see `new`'s
     /// `window.observe_window_appearance` subscription) rather than staying
@@ -418,6 +428,14 @@ impl SettingsView {
         // So a hover is dropped when the window is switched away from.
         subscriptions.push(cx.observe_window_activation(window, |_, _, cx| cx.notify()));
 
+        let font_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        subscriptions.push(cx.subscribe(&font_search, |view: &mut Self, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                view.font_scroll.set_offset(point(px(0.0), px(0.0)));
+                cx.notify();
+            }
+        }));
+
         let (brightness_rx, listener_active) = spawn_brightness_listener();
         let mut view = Self {
             config,
@@ -493,6 +511,10 @@ impl SettingsView {
             connect_focus: cx.focus_handle().tab_stop(true),
             enabled_focus: cx.focus_handle().tab_stop(true),
             theme_picker_focus: cx.focus_handle().tab_stop(true),
+            picker_on_fonts: false,
+            picking_mono: false,
+            font_search,
+            font_scroll: ScrollHandle::new(),
             theme_scroll: ScrollHandle::new(),
             theme_follows_system,
             use_titlebar_bg: saved_prefs.use_titlebar_bg,
@@ -529,9 +551,14 @@ impl SettingsView {
         // focus — including while the theme sheet (which lives outside this
         // view's element tree) is open, or when nothing is focused at all.
         let scroll = view.theme_scroll.clone();
+        let search = view.font_search.clone();
         let follows_system = view.theme_follows_system.clone();
         let match_thumb = view.match_switch_thumb_to_slider.clone();
         view._subscriptions.push(cx.observe_keystrokes(move |_, event, window, cx| {
+            // Typing a "+" or "-" in the font search isn't asking for a theme.
+            if search.focus_handle(cx).is_focused(window) {
+                return;
+            }
             cycle_theme_on_key(event, &scroll, &follows_system, &match_thumb, window, cx);
         }));
         cx.spawn(async move |this, cx| {
@@ -2246,6 +2273,241 @@ fn picker_switch(
         .child(div().text_sm().text_color(p.fg).child(label))
 }
 
+impl SettingsView {
+    /// Opens the sheet on whichever tab it was left on, with what's in use in view.
+    fn open_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        open_theme_sheet(window, cx);
+        if self.picker_on_fonts {
+            self.reveal_font(window, cx);
+        } else {
+            self.reveal_theme(window, cx);
+        }
+    }
+
+    /// Centers the theme in use in the list, unless it is one of the shortcuts.
+    fn reveal_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let theme = cx.theme();
+        let mode = theme.mode;
+        let name = if mode.is_dark() {
+            theme.dark_theme.name.clone()
+        } else {
+            theme.light_theme.name.clone()
+        };
+        let follows_system = self.theme_follows_system.get();
+        let active = picker_entries(cx)
+            .iter()
+            .position(|e| e.is_active(follows_system, mode, &name));
+        if let Some(named) = active.and_then(|index| index.checked_sub(3)) {
+            let (dark_count, light_count) = picker_group_counts(cx);
+            let row = picker_list_child_slot(named, dark_count, light_count);
+            center_row(self.theme_scroll.clone(), row, 1, window);
+        }
+        cx.notify();
+    }
+
+    /// Clears the font search and centers the family in use in the list.
+    fn reveal_font(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.font_search.update(cx, |search, cx| search.set_value("", window, cx));
+        let custom = crate::fonts::families(FontSource::Custom, cx);
+        let (families, current) = if self.picking_mono {
+            (crate::fonts::monospace(cx), custom.mono)
+        } else {
+            (crate::fonts::installed(cx), custom.ui)
+        };
+        if let Some(row) = families.iter().position(|f| Some(f) == current.as_ref()) {
+            center_row(self.font_scroll.clone(), row, 1, window);
+        }
+        cx.notify();
+    }
+}
+
+/// Scrolls `row` to the middle of the list, or as near as its ends allow.
+/// Rows can only be measured once drawn, so this lets `frames` go by first.
+fn center_row(scroll: ScrollHandle, row: usize, frames: u8, window: &mut Window) {
+    window.on_next_frame(move |window, _| {
+        if frames > 0 {
+            center_row(scroll, row, frames - 1, window);
+        } else if let Some(item) = scroll.bounds_for_item(row) {
+            let y = scroll.bounds().center().y - item.center().y;
+            scroll.set_offset(point(px(0.0), y.clamp(-scroll.max_offset().y, px(0.0))));
+            window.refresh();
+        }
+    });
+}
+
+/// The picker's two tabs, underlined like the window's own.
+fn picker_tabs(on_fonts: bool, p: &PickerPalette, cx: &mut Context<SettingsView>) -> impl IntoElement {
+    let tab = |fonts: bool, id: &'static str, label: &'static str, cx: &mut Context<SettingsView>| {
+        let active = fonts == on_fonts;
+        div()
+            .id(id)
+            .px_3()
+            .py_1()
+            .text_sm()
+            .cursor_pointer()
+            .border_b_2()
+            .border_color(if active { p.selected_bg } else { gpui_kit::transparent_black() })
+            .text_color(if active { p.fg } else { p.muted })
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.picker_on_fonts = fonts;
+                if fonts {
+                    view.reveal_font(window, cx);
+                } else {
+                    view.reveal_theme(window, cx);
+                }
+            }))
+            .child(label)
+    };
+    div()
+        .flex()
+        .border_b_1()
+        .border_color(p.border)
+        .child(tab(false, "picker-tab-theme", "Theme", cx))
+        .child(tab(true, "picker-tab-fonts", "Fonts", cx))
+}
+
+/// The picker's Fonts tab: the three sources, each showing what it would
+/// give, and under Custom one searchable list for either family.
+fn fonts_tab(view: &SettingsView, p: &PickerPalette, cx: &mut Context<SettingsView>) -> Vec<AnyElement> {
+    let chosen = crate::theme_prefs::get(cx).font_source;
+    let source_row = |source: FontSource, id: &'static str, label: &'static str, cx: &mut Context<SettingsView>| {
+        let checked = source == chosen;
+        let families = crate::fonts::families(source, cx);
+        let names = [families.ui, families.mono].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        div()
+            .id(id)
+            .flex()
+            .items_start()
+            .gap_2()
+            .py_0p5()
+            .cursor_pointer()
+            .on_click(cx.listener(move |view, _, window, cx| {
+                crate::theme_prefs::update(cx, |p| p.font_source = source);
+                crate::fonts::apply(cx);
+                if source == FontSource::Custom {
+                    view.reveal_font(window, cx);
+                }
+            }))
+            .child(
+                div()
+                    .mt(px(3.0))
+                    .size(px(14.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if checked { p.selected_bg } else { p.muted })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(checked, |d| d.child(div().size(px(8.0)).rounded_full().bg(p.selected_bg))),
+            )
+            .child(
+                div()
+                    .min_w(px(0.0))
+                    .child(div().text_sm().text_color(p.fg).child(label))
+                    // Custom shows its own below.
+                    .when(source != FontSource::Custom, |d| {
+                        d.child(div().text_xs().text_color(p.muted).child(names))
+                    }),
+            )
+            .into_any_element()
+    };
+    let mut parts = vec![
+        source_row(FontSource::Desktop, "font-desktop", "Desktop", cx),
+        source_row(FontSource::Fontconfig, "font-fontconfig", "Fontconfig", cx),
+        source_row(FontSource::Custom, "font-custom", "Custom", cx),
+    ];
+    if chosen != FontSource::Custom {
+        return parts;
+    }
+
+    let custom = crate::fonts::families(FontSource::Custom, cx);
+    let picking_mono = view.picking_mono;
+    let current = if picking_mono { custom.mono.clone() } else { custom.ui.clone() };
+    // Which of the two the list below picks.
+    let which = |mono: bool, id: &'static str, label: &'static str, name: Option<SharedString>, cx: &mut Context<SettingsView>| {
+        let active = mono == picking_mono;
+        div()
+            .id(id)
+            .flex_1()
+            .min_w(px(0.0))
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .border_1()
+            .border_color(if active { p.selected_bg } else { p.border })
+            .cursor_pointer()
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.picking_mono = mono;
+                view.reveal_font(window, cx);
+            }))
+            .child(div().text_xs().text_color(p.muted).child(label))
+            .child(div().text_xs().truncate().text_color(p.fg).children(name))
+    };
+    parts.push(
+        div()
+            .flex()
+            .gap_1()
+            .child(which(false, "font-pick-ui", "Interface", custom.ui, cx))
+            .child(which(true, "font-pick-mono", "Monospace", custom.mono, cx))
+            .into_any_element(),
+    );
+    parts.push(
+        div()
+            .border_1()
+            .border_color(p.border)
+            .rounded_md()
+            .text_color(p.fg)
+            .child(Input::new(&view.font_search).appearance(false))
+            .into_any_element(),
+    );
+
+    let query = view.font_search.read(cx).value().to_lowercase();
+    let families = if picking_mono { crate::fonts::monospace(cx) } else { crate::fonts::installed(cx) };
+    let hover_bg = p.fg.opacity(0.12);
+    let (selected_bg, selected_fg) = (p.selected_bg, p.selected_fg);
+    let rows = families
+        .into_iter()
+        .filter(|family| family.to_lowercase().contains(&query))
+        .enumerate()
+        .map(|(index, family)| {
+            let is_current = Some(&family) == current.as_ref();
+            let picked = family.to_string();
+            div()
+                .id(("font-row", index))
+                .flex_shrink_0()
+                .text_xs()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .when(is_current, |row| row.bg(selected_bg).text_color(selected_fg))
+                .when(!is_current, |row| row.hover(|h| h.bg(hover_bg)))
+                .on_click(move |_, _, cx| {
+                    let picked = Some(picked.clone());
+                    crate::theme_prefs::update(cx, |p| match picking_mono {
+                        true => p.font_mono = picked,
+                        false => p.font_ui = picked,
+                    });
+                    crate::fonts::apply(cx);
+                })
+                .child(family)
+        });
+    parts.push(
+        div()
+            .id("font-list")
+            .track_scroll(&view.font_scroll)
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .children(rows)
+            .into_any_element(),
+    );
+    parts
+}
+
 /// Approximate height of the sheet's title row, in logical pixels.
 const SHEET_TITLE_ROW: f32 = 44.0;
 
@@ -2267,9 +2529,13 @@ fn open_theme_sheet(window: &mut Window, cx: &mut Context<SettingsView>) {
         let p = PickerPalette::for_system(dark);
         let (bg, fg, border) = (p.bg, p.fg, p.border);
         entity.update(cx, |view, cx| {
-            sheet.title("Theme").bg(bg).text_color(fg).border_color(border).px_0().child(theme_picker_panel(
+            let fonts = view
+                .picker_on_fonts
+                .then(|| fonts_tab(view, &p, cx));
+            sheet.title("Appearance").bg(bg).text_color(fg).border_color(border).px_0().child(theme_picker_panel(
                 &view.theme_picker_focus,
                 &view.theme_scroll,
+                fonts,
                 view.use_titlebar_bg,
                 &view.theme_follows_system,
                 &view.match_switch_thumb_to_slider,
@@ -2288,6 +2554,7 @@ fn open_theme_sheet(window: &mut Window, cx: &mut Context<SettingsView>) {
 fn theme_picker_panel(
     focus: &FocusHandle,
     scroll: &ScrollHandle,
+    fonts: Option<Vec<AnyElement>>,
     use_titlebar_bg: bool,
     theme_follows_system: &Rc<Cell<bool>>,
     match_switch_thumb_to_slider: &Rc<Cell<bool>>,
@@ -2295,6 +2562,7 @@ fn theme_picker_panel(
     height: Pixels,
     cx: &mut Context<SettingsView>,
 ) -> impl IntoElement {
+    let tabs = picker_tabs(fonts.is_some(), &p, cx);
     let entries = picker_entries(cx);
     let theme = cx.theme();
     let active_mode = theme.mode;
@@ -2386,6 +2654,10 @@ fn theme_picker_panel(
         .px_3()
         .pb_3()
         .capture_any_mouse_down(move |_, window, cx| window.focus(&click_focus, cx))
+        .child(tabs)
+        .map(|panel| match fonts {
+            Some(fonts) => panel.children(fonts),
+            None => panel
         .child(div().flex().gap_1().children((0..3).map(shortcut_cell)))
         .child(picker_switch(
             "use-titlebar-bg",
@@ -2443,7 +2715,8 @@ fn theme_picker_panel(
                 .gap_1()
                 .overflow_y_scroll()
                 .children(rows),
-        )
+        ),
+        })
 }
 
 /// How close (as a 0..1 fraction, i.e. 1.5 percentage points) the panel's
@@ -3253,9 +3526,9 @@ impl SettingsView {
                         Button::new("open-theme-sheet")
                             .icon(IconName::Palette)
                             .ghost()
-                            .tooltip("Theme")
-                            .on_click(cx.listener(|_this, _event, window, cx| {
-                                open_theme_sheet(window, cx);
+                            .tooltip("Appearance")
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                this.open_appearance(window, cx);
                             })),
                     ),
             )

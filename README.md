@@ -88,15 +88,23 @@ tooltips name the lines and draw a short sample of each:
   <img src="assets/screenshots/history-tooltip-legend.png" alt="Hovering the readings on the History tab lists the ambient, screen, current and target lines in their colors" width="560" />
 </p>
 
-### Themes
+### Appearance
 
-The palette button next to Enabled opens a theme picker as a sheet on the
-right: System, Light and Dark shortcuts, then a scrolling list of bundled
-themes (NumPad `+`/`-` cycles through them). The choice is remembered between
-launches. Two switches adjust how a theme is applied: **Theme switches like
-sliders** draws switch thumbs the way slider thumbs are drawn, and **Use
+The palette button next to Enabled opens a sheet on the right with two tabs.
+
+**Theme** has System, Light and Dark shortcuts, two switches, then a scrolling
+list of bundled themes (NumPad `+`/`-` cycles through them). **Theme switches
+like sliders** draws switch thumbs the way slider thumbs are drawn, and **Use
 titlebar background color** matches the tab bar and status bar to your KDE
 titlebar.
+
+**Fonts** sets where the interface and monospace families come from.
+**Desktop**, the default, follows your desktop's font settings, including changes
+made while Nitwit runs. **Fontconfig** takes its `sans-serif` and `monospace`.
+**Custom** picks from a searchable list of the installed families. Only the
+family is followed, not the size.
+
+The choices are remembered between launches.
 
 <p align="center">
   <img src="assets/screenshots/theme-picker.png" alt="The theme picker sheet open beside the settings window, with Hybrid Dark selected" width="600" />

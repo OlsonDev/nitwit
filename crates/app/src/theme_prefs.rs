@@ -17,6 +17,25 @@ use gpui_kit::*;
 
 const SAVE_DELAY: Duration = Duration::from_millis(600);
 
+/// Where the window's font families come from (see `fonts`).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum FontSource {
+    #[default]
+    Desktop,
+    Fontconfig,
+    Custom,
+}
+
+impl FontSource {
+    fn key(self) -> &'static str {
+        match self {
+            FontSource::Desktop => "desktop",
+            FontSource::Fontconfig => "fontconfig",
+            FontSource::Custom => "custom",
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ThemePrefs {
     /// The picked theme's name, or `None` for "System" (follow the desktop).
@@ -24,6 +43,10 @@ pub struct ThemePrefs {
     pub use_titlebar_bg: bool,
     pub match_switch_thumb_to_slider: bool,
     pub color_thumbnails: bool,
+    pub font_source: FontSource,
+    /// The families picked for [`FontSource::Custom`].
+    pub font_ui: Option<String>,
+    pub font_mono: Option<String>,
 }
 
 impl ThemePrefs {
@@ -49,6 +72,14 @@ impl ThemePrefs {
                     prefs.match_switch_thumb_to_slider = value == "true"
                 }
                 "color_thumbnails" => prefs.color_thumbnails = value == "true",
+                "font_source" => {
+                    prefs.font_source = [FontSource::Fontconfig, FontSource::Custom]
+                        .into_iter()
+                        .find(|source| source.key() == value)
+                        .unwrap_or_default()
+                }
+                "font_ui" => prefs.font_ui = (!value.is_empty()).then(|| value.to_string()),
+                "font_mono" => prefs.font_mono = (!value.is_empty()).then(|| value.to_string()),
                 _ => {}
             }
         }
@@ -60,11 +91,14 @@ impl ThemePrefs {
             return;
         };
         let text = format!(
-            "theme={}\napp_bg_titlebar={}\nswitch_thumb_matches_slider={}\ncolor_thumbnails={}\n",
+            "theme={}\napp_bg_titlebar={}\nswitch_thumb_matches_slider={}\ncolor_thumbnails={}\nfont_source={}\nfont_ui={}\nfont_mono={}\n",
             self.theme.as_deref().unwrap_or(""),
             self.use_titlebar_bg,
             self.match_switch_thumb_to_slider,
             self.color_thumbnails,
+            self.font_source.key(),
+            self.font_ui.as_deref().unwrap_or(""),
+            self.font_mono.as_deref().unwrap_or(""),
         );
         if let Err(e) = std::fs::write(&path, text) {
             eprintln!("nitwit-app: failed to save {}: {e}", path.display());
