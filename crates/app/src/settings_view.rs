@@ -888,7 +888,7 @@ impl SettingsView {
     /// While disabled or on battery: what the daemon has cut back to.
     fn throttle_note(&self) -> Option<String> {
         if !self.config.enabled {
-            return Some("Disabled, so neither the webcam nor the screen is read".into());
+            return Some(DISABLED_NOTE.into());
         }
         let percent = self.battery?;
         let config = &self.config;
@@ -1208,7 +1208,7 @@ fn row_min_width() -> Pixels {
 /// stands in for, so the message centers where those would be: one row's
 /// worth from [`thumbnail_row`], or both rows' combined height from
 /// [`capture_rows`] when neither has fresh data.
-fn stale_row_placeholder(height: Pixels) -> impl IntoElement {
+fn stale_row_placeholder(height: Pixels, message: &'static str) -> impl IntoElement {
     div()
         .min_w(row_min_width())
         .h(height)
@@ -1217,8 +1217,11 @@ fn stale_row_placeholder(height: Pixels) -> impl IntoElement {
         .justify_center()
         .text_xs()
         .text_color(rgb(0x888888))
-        .child("Waiting for a fresh capture…")
+        .child(message)
 }
+
+const WAITING_NOTE: &str = "Waiting for a fresh capture…";
+const DISABLED_NOTE: &str = "Disabled, so neither the webcam nor the screen is captured";
 
 /// Consecutive unchanged polls (at `POLL_INTERVAL` each) before a row counts
 /// as stale — about 3 seconds. Long enough that sensor noise never trips a
@@ -1363,7 +1366,7 @@ fn thumbnail_row(
     lock: (Option<usize>, Hsla),
 ) -> AnyElement {
     if stale {
-        return stale_row_placeholder(height).into_any_element();
+        return stale_row_placeholder(height, WAITING_NOTE).into_any_element();
     }
     div()
         .min_w(row_min_width())
@@ -1383,8 +1386,10 @@ const CAPTURE_ROWS_GAP: Pixels = px(16.0);
 /// [`thumbnail_row`] on its own, but when *neither* has fresh data, two
 /// side-by-side "Waiting for a fresh capture…" messages would just say
 /// the same thing twice — so this collapses them into one, spanning both
-/// rows' combined height.
+/// rows' combined height. While disabled that one message takes their place
+/// at once.
 fn capture_rows(
+    disabled: bool,
     webcam_images: &[Arc<RenderImage>],
     webcam_stale: bool,
     screen_images: &[Arc<RenderImage>],
@@ -1411,10 +1416,11 @@ fn capture_rows(
         .flex()
         .flex_col()
         .gap(CAPTURE_ROWS_GAP);
-    if webcam_stale && screen_stale {
+    if disabled || (webcam_stale && screen_stale) {
+        let message = if disabled { DISABLED_NOTE } else { WAITING_NOTE };
         let combined_height: Pixels =
             [webcam_height, screen_height, CAPTURE_ROWS_GAP].into_iter().sum();
-        wrapper.child(stale_row_placeholder(combined_height))
+        wrapper.child(stale_row_placeholder(combined_height, message))
     } else {
         wrapper
             .child(
@@ -3950,10 +3956,15 @@ impl Render for SettingsView {
         if left {
             self.set_over_thumbnails(false, cx);
         }
-        // Nor when a stale row takes a thumbnail's place.
-        let gone = self.hovered_thumbnail.is_some_and(|(source, _)| self.stale(source));
+        // Nor when a message takes a thumbnail's place.
+        let disabled = !self.config.enabled;
+        let gone = self.hovered_thumbnail.is_some_and(|(source, _)| disabled || self.stale(source))
+            || (disabled && self.locked_thumbnail.is_some());
         if gone {
             self.hovered_thumbnail = None;
+            if disabled {
+                self.locked_thumbnail = None;
+            }
             self.refresh_preview(cx);
         }
         let locked = self.locked_thumbnail.is_some();
@@ -4258,6 +4269,7 @@ impl Render for SettingsView {
                     ),
             )
             .child(capture_rows(
+                !self.config.enabled,
                 &self.webcam_images,
                 self.stale(Source::Webcam),
                 &self.screen_images,
