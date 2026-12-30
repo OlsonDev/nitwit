@@ -26,14 +26,28 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::curve_view::{
+    HEADER_HEIGHT as CURVE_HEADER_HEIGHT, INSET as CURVE_INSET, PLOT_HEIGHT as CURVE_PLOT_HEIGHT,
+    ROW_GAP as CURVE_ROW_GAP,
+};
 use crate::history_view::Series;
 use gpui_kit::base::{Disableable, SliderIndicator, SliderThumb, SliderTrack};
 
-use nitwit_common::captured_brightness_shm::CapturedBrightnessShm;
+use nitwit_common::captured_brightness_shm::{CapturedBrightnessShm, MAX_THUMBS};
 use nitwit_common::live_samples::LiveRing;
-use nitwit_common::{target_fraction, Config, ConfigWatcher, GrayThumb};
+use nitwit_common::{target_fraction, Config, ConfigWatcher, Source, Thumb};
+
+/// The diameter of the library slider's thumb.
+const BIAS_THUMB_SIZE: Pixels = px(16.0);
+
+/// Space kept around the enlarged thumbnail.
+const PREVIEW_MARGIN: Pixels = px(16.0);
+/// One width for the Connect and Disconnect labels.
+const CONNECT_WIDTH: Pixels = px(104.0);
 
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
+/// How often to look for a new frame of the captured brightness.
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 /// A fixed window size that fits the Brightness tab exactly, with the same
 /// margin under the thumbnails as beside them (gpui-kit's layout is flex-based
@@ -44,7 +58,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(150);
 /// The height adds [`TAB_BAR_HEIGHT`] and [`STATUS_BAR_HEIGHT`] on top of the
 /// content's; the width leaves room for the status bar's cells.
 pub fn window_size() -> Size<Pixels> {
-    size(px(700.0), [px(785.0), TAB_BAR_HEIGHT, STATUS_BAR_HEIGHT].into_iter().sum())
+    size(px(700.0), [px(689.0), TAB_BAR_HEIGHT, STATUS_BAR_HEIGHT].into_iter().sum())
 }
 
 fn connected_state_path() -> std::path::PathBuf {
@@ -73,6 +87,34 @@ pub struct SettingsView {
     connected: bool,
     webcam_images: Vec<Arc<RenderImage>>,
     screen_images: Vec<Arc<RenderImage>>,
+    /// The bitmaps behind those images, for enlarging a hovered one.
+    webcam_thumbs: Vec<Thumb>,
+    screen_thumbs: Vec<Thumb>,
+    /// The thumbnail under the pointer: whose row, and where in it.
+    hovered_thumbnail: Option<(Source, usize)>,
+    /// The clicked thumbnail, shown enlarged while no other is under the
+    /// pointer.
+    locked_thumbnail: Option<(Source, Place)>,
+    /// The enlarged hovered thumbnail, with its size in device pixels and the
+    /// bytes it was made from.
+    preview: Option<(Arc<RenderImage>, (u32, u32), Vec<u8>)>,
+    /// The room for it above the thumbnails, in device pixels.
+    preview_room: (u32, u32),
+    /// Whether the pointer is anywhere over the thumbnail rows, gaps included.
+    over_thumbnails: bool,
+    hint: Option<Hint>,
+    /// Shows a tile's tooltip once due; dropping it calls that off.
+    hint_due: Option<Task<()>>,
+    /// Whether the last frame drawn was of the Settings tab.
+    was_on_settings: bool,
+    /// The last snapshot read, to skip reading it again.
+    snapshot_sequence: u64,
+    /// Where the "Captured brightness" heading was last painted.
+    captured_top: Rc<Cell<Pixels>>,
+    /// Thumbnails per row, as many as fit the window.
+    thumbnail_count: usize,
+    /// Whether the first thumbnail of each row is shown in color.
+    color_thumbnails: bool,
     /// How many consecutive polls each row's most detailed level has come
     /// back byte-identical to the one before — see `STALE_AFTER_POLLS` and
     /// `spawn_poll`. There's no daemon-reported "still waiting on the
@@ -110,6 +152,7 @@ pub struct SettingsView {
     /// Button implements `InteractiveElement` directly, so (unlike the
     /// sliders) it can just take one of ours as-is.
     connect_focus: FocusHandle,
+    color_focus: FocusHandle,
 
     /// Same situation as the sliders — `Switch` has no hook to take an
     /// external handle and has no keyboard support of its own at all (no
@@ -145,6 +188,8 @@ pub struct SettingsView {
     match_switch_thumb_to_slider: Rc<Cell<bool>>,
 
     pub(crate) curve: crate::curve_view::CurveState,
+    /// Whether the bias slider's last first click was on its thumb.
+    bias_thumb_pressed: bool,
     /// Where the curve graph gets the latest reading while "Captured
     /// brightness" is disconnected, and what it last read there.
     ring: Option<LiveRing>,
@@ -254,11 +299,13 @@ impl SettingsView {
             }
         }));
         subscriptions.push(cx.subscribe(&bias, |this, _state, event, cx| {
-            if let SliderEvent::Release(v) = event {
-                this.config.bias = v.end() as f64;
+            // The graph follows the drag; only letting go saves.
+            let (SliderEvent::Change(v) | SliderEvent::Release(v)) = event;
+            this.config.bias = (f64::from(v.end()) * 100.0).round() / 100.0;
+            if matches!(event, SliderEvent::Release(_)) {
                 this.save_config();
-                cx.notify();
             }
+            cx.notify();
         }));
         subscriptions.push(cx.subscribe(&smoothing, |this, _state, event, cx| {
             if let SliderEvent::Release(v) = event {
@@ -338,6 +385,9 @@ impl SettingsView {
             }
         }));
 
+        // So a hover is dropped when the window is switched away from.
+        subscriptions.push(cx.observe_window_activation(window, |_, _, cx| cx.notify()));
+
         let (brightness_rx, listener_active) = spawn_brightness_listener();
         let mut view = Self {
             config,
@@ -345,6 +395,20 @@ impl SettingsView {
             connected: false,
             webcam_images: Vec::new(),
             screen_images: Vec::new(),
+            webcam_thumbs: Vec::new(),
+            screen_thumbs: Vec::new(),
+            hovered_thumbnail: None,
+            locked_thumbnail: None,
+            preview: None,
+            preview_room: (0, 0),
+            over_thumbnails: false,
+            hint: None,
+            hint_due: None,
+            was_on_settings: true,
+            snapshot_sequence: 0,
+            captured_top: Rc::new(Cell::new(px(0.0))),
+            thumbnail_count: 5,
+            color_thumbnails: saved_prefs.color_thumbnails,
             webcam_unchanged_polls: 0,
             screen_unchanged_polls: 0,
             last_webcam_level0: None,
@@ -391,6 +455,7 @@ impl SettingsView {
             battery_throttle_focus: cx.focus_handle(),
             battery_sleep_focus: cx.focus_handle(),
             battery_resume_focus: cx.focus_handle(),
+            color_focus: cx.focus_handle().tab_stop(true),
             connect_focus: cx.focus_handle().tab_stop(true),
             enabled_focus: cx.focus_handle().tab_stop(true),
             theme_picker_focus: cx.focus_handle().tab_stop(true),
@@ -399,6 +464,7 @@ impl SettingsView {
             use_titlebar_bg: saved_prefs.use_titlebar_bg,
             match_switch_thumb_to_slider,
             curve: Default::default(),
+            bias_thumb_pressed: false,
             ring: LiveRing::open().ok(),
             ring_reading: None,
             tab: Tab::Brightness,
@@ -452,6 +518,7 @@ impl SettingsView {
         })
         .detach();
         Self::spawn_poll(cx);
+        Self::spawn_frame_poll(cx);
         view._config_watcher = Self::follow_config(window, cx);
         view
     }
@@ -469,6 +536,14 @@ impl SettingsView {
         };
         let reading = Some((f64::from(s.ambient), f64::from(s.content)));
         std::mem::replace(&mut self.ring_reading, reading) != reading
+    }
+
+    fn reset_bias(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.bias = 1.0;
+        self.bias
+            .update(cx, |slider, cx| slider.set_value(1.0, window, cx));
+        self.save_config();
+        cx.notify();
     }
 
     pub(crate) fn save_config(&self) {
@@ -525,26 +600,208 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Tells the daemon what the thumbnail rows want: how many, and the first
+    /// of each in color if the Color switch is on.
+    fn request_thumbnails(&self) {
+        if let Some(shm) = &self.shm {
+            let count = if self.connected { self.thumbnail_count } else { 0 };
+            shm.request_thumbnails(count, self.color_thumbnails);
+        }
+    }
+
+    /// Asks the daemon for the large previews that could be shown: both while
+    /// the pointer is over the thumbnails, so they're ready whichever it lands
+    /// on, otherwise only a locked first thumbnail's.
+    fn request_preview(&self) {
+        let Some(shm) = &self.shm else {
+            return;
+        };
+        let sources = match self.locked_thumbnail {
+            _ if !self.connected || self.tab != Tab::Brightness => [false; 2],
+            _ if self.over_thumbnails => [true; 2],
+            Some((source, Place::First)) => [source == Source::Webcam, source == Source::Screen],
+            _ => [false; 2],
+        };
+        shm.request_previews(sources, self.preview_room);
+    }
+
+    /// The pointer moving over something with a locking tooltip, which follows
+    /// it. Over the tiles it waits once, then stays for as long as the pointer
+    /// is in the rows; over the preview it's immediate.
+    fn move_hint(&mut self, on: HintOn, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let preview = on == HintOn::Preview;
+        if let Some(hint) = self.hint.as_mut().filter(|hint| (hint.on == HintOn::Preview) == preview)
+        {
+            hint.on = on;
+            hint.at = at;
+            if hint.shown {
+                cx.notify();
+            }
+            return;
+        }
+        self.hint = Some(Hint { on, at, shown: preview });
+        self.hint_due = (!preview).then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(HINT_DELAY).await;
+                let _ = this.update(cx, |view, cx| {
+                    if let Some(hint) = &mut view.hint {
+                        hint.shown = true;
+                        cx.notify();
+                    }
+                });
+            })
+        });
+        cx.notify();
+    }
+
+    /// The pointer moving in the gaps, where the tooltip keeps following but
+    /// still speaks of the last tile.
+    fn move_hint_between_tiles(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some(Hint { on: on @ HintOn::Tile(..), .. }) = self.hint {
+            self.move_hint(on, at, cx);
+        }
+    }
+
+    fn leave_hint(&mut self, on: HintOn, cx: &mut Context<Self>) {
+        if self.hint.is_some_and(|hint| hint.on == on) {
+            self.hint = None;
+            self.hint_due = None;
+            cx.notify();
+        }
+    }
+
+    /// A click on a tile: the tooltip stays, or shows at once, to say what the
+    /// next one will do.
+    fn click_tile(&mut self, source: Source, index: usize, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let on = HintOn::Tile(source, index);
+        self.hint = Some(Hint { on, at, shown: true });
+        self.hint_due = None;
+        self.toggle_lock(source, index, cx);
+    }
+
+    /// How many thumbnails a row has: as many as were asked for, unless the
+    /// source has fewer mip levels than that.
+    fn row_len(&self, source: Source) -> usize {
+        let thumbs = match source {
+            Source::Webcam => &self.webcam_thumbs,
+            Source::Screen => &self.screen_thumbs,
+        };
+        match thumbs.len() {
+            0 => self.thumbnail_count.min(USUAL_ROW_LEN),
+            len => len,
+        }
+    }
+
+    /// Locks the preview to a thumbnail, or lets it go if it's locked there.
+    fn toggle_lock(&mut self, source: Source, index: usize, cx: &mut Context<Self>) {
+        if !self.connected {
+            return;
+        }
+        let count = self.row_len(source);
+        let was = self.locked_thumbnail;
+        let same = was.is_some_and(|(from, place)| from == source && place.index(count) == index);
+        self.locked_thumbnail = (!same).then(|| (source, Place::of(index, count)));
+        self.request_preview();
+        self.refresh_preview(cx);
+        cx.notify();
+    }
+
+    /// The pointer arriving on a thumbnail. It stays the one shown until
+    /// another is reached or the pointer leaves the rows altogether.
+    fn hover_thumbnail(&mut self, source: Source, index: usize, cx: &mut Context<Self>) {
+        self.hovered_thumbnail = Some((source, index));
+        // In case the rows' own hover was dropped while the pointer stayed.
+        self.over_thumbnails = true;
+        self.request_preview();
+        self.refresh_preview(cx);
+        cx.notify();
+    }
+
+    fn set_over_thumbnails(&mut self, over: bool, cx: &mut Context<Self>) {
+        self.over_thumbnails = over;
+        if !over {
+            self.hovered_thumbnail = None;
+            if self.hint.is_some_and(|hint| hint.on != HintOn::Preview) {
+                self.hint = None;
+                self.hint_due = None;
+            }
+        }
+        self.request_preview();
+        self.refresh_preview(cx);
+        cx.notify();
+    }
+
+    /// Rebuilds the enlarged thumbnail if what it shows has changed. The first
+    /// of a row comes large from the daemon; the others, and the first until
+    /// that arrives, are the thumbnail itself with its pixels kept square-edged.
+    fn refresh_preview(&mut self, cx: &mut App) {
+        let hovered = self.hovered_thumbnail.map(|(source, index)| (source, Ok(index)));
+        let locked = self.locked_thumbnail.map(|(source, place)| (source, Err(place)));
+        let shown = hovered.or(locked).filter(|_| self.tab == Tab::Brightness);
+        let shown = shown.and_then(|(source, at)| {
+            let thumbs = match source {
+                Source::Webcam => &self.webcam_thumbs,
+                Source::Screen => &self.screen_thumbs,
+            };
+            // The first thumbnail has the source's shape.
+            let first = thumbs.first()?;
+            let index = at.unwrap_or_else(|place| place.index(thumbs.len()));
+            let (room_w, room_h) = self.preview_room;
+            let scale = (f64::from(room_w) / f64::from(first.width))
+                .min(f64::from(room_h) / f64::from(first.height));
+            let side = |s: u32| (f64::from(s) * scale).round() as u32;
+            let size = (side(first.width), side(first.height));
+            let large = self
+                .shm
+                .as_ref()
+                .filter(|_| index == 0)
+                .and_then(|shm| shm.read_preview(source));
+            let thumb = large.or_else(|| thumbs.get(index).cloned())?;
+            (size.0 > 0 && size.1 > 0).then_some((thumb, size))
+        });
+        let unchanged = match (&shown, &self.preview) {
+            (Some((thumb, size)), Some((_, was_size, was))) => size == was_size && thumb.pixels == *was,
+            (None, None) => true,
+            _ => false,
+        };
+        if unchanged {
+            return;
+        }
+        let next = shown.map(|(thumb, size)| (preview_image(&thumb, size), size, thumb.pixels));
+        if let Some((old, ..)) = std::mem::replace(&mut self.preview, next) {
+            cx.drop_image(old, None);
+        }
+    }
+
+    fn set_color_thumbnails(&mut self, color: bool, cx: &mut Context<Self>) {
+        self.color_thumbnails = color;
+        crate::theme_prefs::update(cx, |prefs| prefs.color_thumbnails = color);
+        self.request_thumbnails();
+        cx.notify();
+    }
+
     fn set_connected(&mut self, connected: bool) {
         self.connected = connected;
         save_connected_state(connected);
-        if let Some(shm) = &self.shm {
-            shm.set_captured_brightness_requested(connected);
-        }
+        self.request_thumbnails();
         if !connected {
             self.webcam_images.clear();
             self.screen_images.clear();
+            self.webcam_thumbs.clear();
+            self.screen_thumbs.clear();
             self.webcam_unchanged_polls = 0;
             self.screen_unchanged_polls = 0;
             self.last_webcam_level0 = None;
             self.last_screen_level0 = None;
+            self.snapshot_sequence = 0;
+            self.locked_thumbnail = None;
         }
     }
 
     /// Tracks a row's own `*_unchanged_polls`/`last_*_level0` pair — see
     /// their doc comment — given this poll's most detailed level, `None` if
     /// this row captured no levels at all this tick.
-    fn track_staleness(unchanged_polls: &mut u32, last_level0: &mut Option<Vec<u8>>, thumbs: &[GrayThumb]) {
+    fn track_staleness(unchanged_polls: &mut u32, last_level0: &mut Option<Vec<u8>>, thumbs: &[Thumb]) {
         let Some(level0) = thumbs.first().map(|t| &t.pixels) else {
             return;
         };
@@ -554,6 +811,46 @@ impl SettingsView {
             *unchanged_polls = 0;
             *last_level0 = Some(level0.clone());
         }
+    }
+
+    /// Takes up whatever the daemon has published since last time.
+    fn read_frames(&mut self, cx: &mut Context<Self>) {
+        let Some(shm) = self.shm.as_ref().filter(|_| self.connected) else {
+            return;
+        };
+        let sequence = shm.sequence();
+        if sequence == self.snapshot_sequence {
+            return;
+        }
+        self.snapshot_sequence = sequence;
+        let (webcam_luma, webcam_thumbs, screen_luma, screen_thumbs) = shm.read_snapshot();
+        let webcam = webcam_thumbs.iter().map(thumb_to_image).collect();
+        let screen = screen_thumbs.iter().map(thumb_to_image).collect();
+        // Each frame's textures replace the last's, which would otherwise
+        // stay on the GPU.
+        for old in std::mem::replace(&mut self.webcam_images, webcam)
+            .into_iter()
+            .chain(std::mem::replace(&mut self.screen_images, screen))
+        {
+            cx.drop_image(old, None);
+        }
+        self.webcam_thumbs = webcam_thumbs;
+        self.screen_thumbs = screen_thumbs;
+        self.ambient_luma = Some(webcam_luma);
+        self.screen_luma = Some(screen_luma);
+        self.refresh_preview(cx);
+        cx.notify();
+    }
+
+    /// Reads the daemon's frames as often as it publishes them.
+    fn spawn_frame_poll(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(FRAME_INTERVAL).await;
+            if this.update(cx, |view, cx| view.read_frames(cx)).is_err() {
+                break;
+            }
+        })
+        .detach();
     }
 
     fn spawn_poll(cx: &mut Context<Self>) {
@@ -596,33 +893,23 @@ impl SettingsView {
                             view.os_brightness_frac = os;
                         }
 
-                        let (mut ambient, mut screen) = (None, None);
                         if view.connected {
-                            if let Some(shm) = &view.shm {
-                                let (webcam_luma, webcam_thumbs, screen_luma, screen_thumbs) =
-                                    shm.read_snapshot();
-                                ambient = Some(webcam_luma);
-                                screen = Some(screen_luma);
-                                Self::track_staleness(
-                                    &mut view.webcam_unchanged_polls,
-                                    &mut view.last_webcam_level0,
-                                    &webcam_thumbs,
-                                );
-                                Self::track_staleness(
-                                    &mut view.screen_unchanged_polls,
-                                    &mut view.last_screen_level0,
-                                    &screen_thumbs,
-                                );
-                                view.webcam_images =
-                                    webcam_thumbs.iter().map(thumb_to_image).collect();
-                                view.screen_images =
-                                    screen_thumbs.iter().map(thumb_to_image).collect();
-                            }
+                            Self::track_staleness(
+                                &mut view.webcam_unchanged_polls,
+                                &mut view.last_webcam_level0,
+                                &view.webcam_thumbs,
+                            );
+                            Self::track_staleness(
+                                &mut view.screen_unchanged_polls,
+                                &mut view.last_screen_level0,
+                                &view.screen_thumbs,
+                            );
                             changed = true;
+                        } else {
+                            changed |= view.ambient_luma.is_some() || view.screen_luma.is_some();
+                            view.ambient_luma = None;
+                            view.screen_luma = None;
                         }
-                        changed |= ambient != view.ambient_luma || screen != view.screen_luma;
-                        view.ambient_luma = ambient;
-                        view.screen_luma = screen;
                         if changed {
                             cx.notify();
                         }
@@ -644,7 +931,8 @@ impl Drop for SettingsView {
         // clears the shared-memory "please capture extra data" flag, not
         // any process-wide cleanup.
         if let Some(shm) = &self.shm {
-            shm.set_captured_brightness_requested(false);
+            shm.request_thumbnails(0, false);
+            shm.request_previews([false; 2], (0, 0));
         }
     }
 }
@@ -673,29 +961,60 @@ impl Drop for SettingsView {
 /// thumbnail size or display scale.
 const MIN_TEXTURE_SIZE: u32 = 256;
 
-/// Converts a `GrayThumb`'s raw single-channel bitmap into a GPUI texture,
-/// replicated across R/G/B with full alpha (gpui's own image loader swaps
-/// the R and B bytes to get the BGRA order its renderer expects, but R and B
-/// are already equal here, so that swap is a no-op and can be skipped), and
-/// nearest-neighbor-upscaled to at least [`MIN_TEXTURE_SIZE`] on its longer
-/// side (see its docs for why) — a no-op for any level already that large.
-fn thumb_to_image(thumb: &GrayThumb) -> Arc<RenderImage> {
+/// Converts a `Thumb`'s bitmap into a GPUI texture, which wants BGRA: a color
+/// one already is, and a gray one is replicated across the three channels.
+/// It is nearest-neighbor-upscaled to at least [`MIN_TEXTURE_SIZE`] on its
+/// longer side (see its docs for why) — a no-op for any level already that
+/// large.
+fn thumb_to_image(thumb: &Thumb) -> Arc<RenderImage> {
     let longer_side = thumb.width.max(thumb.height).max(1);
     let scale = (MIN_TEXTURE_SIZE / longer_side).max(1);
     let out_w = thumb.width * scale;
     let out_h = thumb.height * scale;
+    let step = Thumb::bytes_per_pixel(thumb.color);
 
-    let mut rgba = Vec::with_capacity((out_w * out_h * 4) as usize);
+    let mut bgra = Vec::with_capacity((out_w * out_h * 4) as usize);
     for y in 0..out_h {
         let src_y = y / scale;
         for x in 0..out_w {
-            let src_x = x / scale;
-            let p = thumb.pixels[(src_y * thumb.width + src_x) as usize];
-            rgba.extend_from_slice(&[p, p, p, 255]);
+            let at = (src_y * thumb.width + x / scale) as usize * step;
+            if thumb.color {
+                bgra.extend_from_slice(&[thumb.pixels[at], thumb.pixels[at + 1], thumb.pixels[at + 2], 255]);
+            } else {
+                let p = thumb.pixels[at];
+                bgra.extend_from_slice(&[p, p, p, 255]);
+            }
         }
     }
-    let buffer = image::RgbaImage::from_raw(out_w, out_h, rgba)
+    let buffer = image::RgbaImage::from_raw(out_w, out_h, bgra)
         .expect("upscaled buffer's dimensions should match its pixel data length");
+    Arc::new(RenderImage::new(vec![Frame::new(buffer)]))
+}
+
+/// `thumb` stretched to `size`, each source pixel kept as a sharp-edged block.
+fn preview_image(thumb: &Thumb, size: (u32, u32)) -> Arc<RenderImage> {
+    let step = Thumb::bytes_per_pixel(thumb.color);
+    let (width, height) = (size.0 as usize, size.1 as usize);
+    let columns: Vec<usize> = (0..width)
+        .map(|x| x * thumb.width as usize / width * step)
+        .collect();
+    let mut bgra = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        let row = y * thumb.height as usize / height * thumb.width as usize * step;
+        for &column in &columns {
+            let at = row + column;
+            if thumb.color {
+                // Screen frames leave their fourth byte empty.
+                bgra.extend_from_slice(&thumb.pixels[at..at + 3]);
+                bgra.push(255);
+            } else {
+                let p = thumb.pixels[at];
+                bgra.extend_from_slice(&[p, p, p, 255]);
+            }
+        }
+    }
+    let buffer = image::RgbaImage::from_raw(size.0, size.1, bgra)
+        .expect("the preview's dimensions should match its pixel data length");
     Arc::new(RenderImage::new(vec![Frame::new(buffer)]))
 }
 
@@ -709,7 +1028,17 @@ fn thumb_to_image(thumb: &GrayThumb) -> Arc<RenderImage> {
 /// other. A fixed width sidesteps that entirely: it can't be a fraction of
 /// something that moves if it was never a fraction of anything.
 const THUMBNAIL_WIDTH: Pixels = px(120.0);
-const THUMBNAIL_HEIGHT: Pixels = px(90.0);
+
+/// The height of a source's tiles: the shape of its first thumbnail, which is
+/// the source's, or a usual one before any has arrived.
+fn thumbnail_height(thumbs: &[Thumb], source: Source) -> Pixels {
+    let (width, height) = match (thumbs.first(), source) {
+        (Some(first), _) => (first.width, first.height),
+        (None, Source::Webcam) => (16, 9),
+        (None, Source::Screen) => (16, 10),
+    };
+    px((f32::from(THUMBNAIL_WIDTH) * height as f32 / width.max(1) as f32).round())
+}
 
 /// A placeholder tile's background when it has no image yet — faint rather
 /// than a flat mid-gray, and on the *opposite* side of the active theme's
@@ -721,23 +1050,31 @@ fn thumbnail_placeholder_bg(dark_theme: bool) -> Hsla {
 }
 
 /// One thumbnail cell, showing the real captured bitmap stretched to fill
-/// regardless of its source aspect ratio (the last, 1x1 pyramid stage
-/// shouldn't be stretched into a square the way preserving aspect ratio
-/// would do), or a faint placeholder when nothing has been captured yet
+/// its source's shape (the coarse stages' grids, down to 1x1, aren't quite it), or a faint placeholder when nothing has been captured yet
 /// (e.g. right after Connect, before the first poll). `overflow_hidden`
 /// matters here: without it, the image can paint past this element's edges
 /// into its neighbors.
-fn thumbnail_cell(image: Option<&Arc<RenderImage>>, placeholder_bg: Hsla) -> impl IntoElement {
+fn thumbnail_cell(
+    image: Option<&Arc<RenderImage>>,
+    height: Pixels,
+    placeholder_bg: Hsla,
+    outline: Option<Hsla>,
+) -> impl IntoElement {
     let tile = div()
         .flex_shrink_0()
         .w(THUMBNAIL_WIDTH)
-        .h(THUMBNAIL_HEIGHT)
+        .h(height)
+        .relative()
         .overflow_hidden()
         .bg(placeholder_bg);
     match image {
         Some(image) => tile.child(img(image.clone()).size_full().object_fit(ObjectFit::Fill)),
         None => tile,
     }
+    // Over the image, so marking a tile doesn't shrink what it shows.
+    .children(outline.map(|color| {
+        div().absolute().top_0().left_0().size_full().border_2().border_color(color)
+    }))
 }
 
 /// The width of a full row of 5 [`thumbnail_cell`]s — applied as a
@@ -775,17 +1112,150 @@ fn stale_row_placeholder(height: Pixels) -> impl IntoElement {
 /// doesn't either, short enough to show up quickly during an actual stall.
 const STALE_AFTER_POLLS: u32 = 20;
 
-/// Either a row of 5 [`thumbnail_cell`]s, or — while `stale` —
+/// What the locking tooltip is about.
+#[derive(Clone, Copy, PartialEq)]
+enum HintOn {
+    Tile(Source, usize),
+    Preview,
+}
+
+/// The locking tooltip. The library's close on a click and stay where they
+/// appeared, so this one is drawn by the view.
+#[derive(Clone, Copy)]
+struct Hint {
+    on: HintOn,
+    at: Point<Pixels>,
+    shown: bool,
+}
+
+/// How long the pointer rests on a tile before its tooltip, as for others.
+const HINT_DELAY: Duration = Duration::from_millis(500);
+
+/// Where in a row a locked thumbnail is, so that it stays put as resizing the
+/// window changes how many there are. The two at each end are kept by their
+/// place from that end; the rest by how far along the row they are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Place {
+    First,
+    Second,
+    SecondToLast,
+    Last,
+    /// From 0 at the first to 1 at the last.
+    Along(f32),
+}
+
+impl Place {
+    fn of(index: usize, count: usize) -> Self {
+        match index {
+            0 => Self::First,
+            1 => Self::Second,
+            i if i + 1 >= count => Self::Last,
+            i if i + 2 == count => Self::SecondToLast,
+            i => Self::Along(i as f32 / (count - 1) as f32),
+        }
+    }
+
+    /// The thumbnail this is in a row of `count`. One kept by distance never
+    /// becomes the first or last, which show something else altogether.
+    fn index(self, count: usize) -> usize {
+        let last = count.saturating_sub(1);
+        match self {
+            Self::First => 0,
+            Self::Second => 1.min(last),
+            Self::SecondToLast => last.saturating_sub(1),
+            Self::Last => last,
+            Self::Along(along) => ((along * last as f32).round() as usize)
+                .max(1)
+                .min(last.saturating_sub(1)),
+        }
+    }
+}
+
+/// The least space between two thumbnails in a row.
+const THUMBNAIL_GAP: Pixels = px(8.0);
+
+/// A full row for a 1080p camera or a screen of this size: the first
+/// thumbnail, five mip levels and the 1×1 one.
+const USUAL_ROW_LEN: usize = 7;
+
+/// How many thumbnails fit across a window this wide, never fewer than five.
+fn thumbnails_across(window_width: Pixels) -> usize {
+    // The settings column is padded by 16px on each side.
+    let room = window_width - px(32.0) + THUMBNAIL_GAP;
+    ((room / (THUMBNAIL_WIDTH + THUMBNAIL_GAP)) as usize).clamp(5, MAX_THUMBS)
+}
+
+/// A row's thumbnails, or `count` placeholders before any have arrived.
+fn thumbnail_cells(
+    images: &[Arc<RenderImage>],
+    height: Pixels,
+    count: usize,
+    placeholder_bg: Hsla,
+    source: Source,
+    view: &Entity<SettingsView>,
+    (locked, outline): (Option<usize>, Hsla),
+) -> Vec<AnyElement> {
+    let name = match source {
+        Source::Webcam => "webcam-thumbnail",
+        Source::Screen => "screen-thumbnail",
+    };
+    let shown = match images.len() {
+        0 => count.min(USUAL_ROW_LEN),
+        len => len,
+    };
+    (0..shown)
+        .map(|i| {
+            let view = view.clone();
+            let clicked = view.clone();
+            let moved = view.clone();
+            div()
+                .id((name, i))
+                .flex_shrink_0()
+                .cursor_pointer()
+                .on_click(move |event, _, cx| {
+                    clicked.update(cx, |view, cx| view.click_tile(source, i, event.position(), cx));
+                })
+                .on_mouse_move(move |event, _, cx| {
+                    moved.update(cx, |view, cx| {
+                        view.move_hint(HintOn::Tile(source, i), event.position, cx)
+                    });
+                })
+                .on_hover(move |hovered, _, cx| {
+                    if *hovered {
+                        view.update(cx, |view, cx| view.hover_thumbnail(source, i, cx));
+                    }
+                })
+                .child(thumbnail_cell(
+                    images.get(i),
+                    height,
+                    placeholder_bg,
+                    (locked == Some(i)).then_some(outline),
+                ))
+                .into_any_element()
+        })
+        .collect()
+}
+
+/// Either a row of [`thumbnail_cell`]s, or — while `stale` —
 /// `stale_row_placeholder` in their place.
-fn thumbnail_row(images: &[Arc<RenderImage>], stale: bool, placeholder_bg: Hsla) -> AnyElement {
+fn thumbnail_row(
+    images: &[Arc<RenderImage>],
+    height: Pixels,
+    count: usize,
+    stale: bool,
+    placeholder_bg: Hsla,
+    source: Source,
+    view: &Entity<SettingsView>,
+    lock: (Option<usize>, Hsla),
+) -> AnyElement {
     if stale {
-        return stale_row_placeholder(THUMBNAIL_HEIGHT).into_any_element();
+        return stale_row_placeholder(height).into_any_element();
     }
     div()
         .min_w(row_min_width())
         .flex()
         .justify_between()
-        .children((0..5).map(|i| thumbnail_cell(images.get(i), placeholder_bg)))
+        .children(thumbnail_cells(images, height, count, placeholder_bg, source, view, lock))
         .into_any_element()
 }
 
@@ -793,7 +1263,7 @@ fn thumbnail_row(images: &[Arc<RenderImage>], stale: bool, placeholder_bg: Hsla)
 /// not `#settings-scroll`'s generic `gap_4` between unrelated sections,
 /// so [`capture_rows`]'s combined-placeholder height has an exact number
 /// to add up to.
-const CAPTURE_ROWS_GAP: Pixels = px(8.0);
+const CAPTURE_ROWS_GAP: Pixels = px(16.0);
 
 /// The webcam and screen capture rows together: normally each is
 /// [`thumbnail_row`] on its own, but when *neither* has fresh data, two
@@ -805,17 +1275,34 @@ fn capture_rows(
     webcam_stale: bool,
     screen_images: &[Arc<RenderImage>],
     screen_stale: bool,
+    [webcam_height, screen_height]: [Pixels; 2],
+    (locked, outline): ([Option<usize>; 2], Hsla),
     placeholder_bg: Hsla,
+    count: usize,
+    view: &Entity<SettingsView>,
 ) -> impl IntoElement {
-    let wrapper = div().min_w(row_min_width()).flex().flex_col().gap(CAPTURE_ROWS_GAP);
+    let over = view.clone();
+    let moved = view.clone();
+    let wrapper = div()
+        .id("capture-rows")
+        .on_mouse_move(move |event, _, cx| {
+            moved.update(cx, |view, cx| view.move_hint_between_tiles(event.position, cx));
+        })
+        .on_hover(move |hovered, _, cx| {
+            over.update(cx, |view, cx| view.set_over_thumbnails(*hovered, cx));
+        })
+        .min_w(row_min_width())
+        .flex()
+        .flex_col()
+        .gap(CAPTURE_ROWS_GAP);
     if webcam_stale && screen_stale {
         let combined_height: Pixels =
-            [THUMBNAIL_HEIGHT, THUMBNAIL_HEIGHT, CAPTURE_ROWS_GAP].into_iter().sum();
+            [webcam_height, screen_height, CAPTURE_ROWS_GAP].into_iter().sum();
         wrapper.child(stale_row_placeholder(combined_height))
     } else {
         wrapper
-            .child(thumbnail_row(webcam_images, webcam_stale, placeholder_bg))
-            .child(thumbnail_row(screen_images, screen_stale, placeholder_bg))
+            .child(thumbnail_row(webcam_images, webcam_height, count, webcam_stale, placeholder_bg, Source::Webcam, view, (locked[0], outline)))
+            .child(thumbnail_row(screen_images, screen_height, count, screen_stale, placeholder_bg, Source::Screen, view, (locked[1], outline)))
     }
 }
 
@@ -3030,7 +3517,113 @@ impl Render for SettingsView {
         };
         let shm_available = self.shm.is_some();
         let connected = self.connected;
+        let across = thumbnails_across(window.viewport_size().width);
+        if across != self.thumbnail_count {
+            self.thumbnail_count = across;
+            self.request_thumbnails();
+        }
         let placeholder_bg = thumbnail_placeholder_bg(cx.theme().mode.is_dark());
+
+        // Everything above the thumbnails, which is blanked while a preview
+        // could be there.
+        let room_top = PREVIEW_MARGIN;
+        let room = size(
+            (window.viewport_size().width - PREVIEW_MARGIN * 2.0).max(px(0.0)),
+            (self.captured_top.get() - PREVIEW_MARGIN - room_top).max(px(0.0)),
+        );
+        let device = window.scale_factor();
+        let room_pixels = (
+            (f32::from(room.width) * device) as u32,
+            (f32::from(room.height) * device) as u32,
+        );
+        let on_settings = self.tab == Tab::Brightness;
+        if room_pixels != self.preview_room || on_settings != self.was_on_settings {
+            self.preview_room = room_pixels;
+            self.was_on_settings = on_settings;
+            self.request_preview();
+            self.refresh_preview(cx);
+        }
+        // No hover-off arrives when the window is switched away from or the
+        // tab changes.
+        let left = (self.over_thumbnails || self.hovered_thumbnail.is_some())
+            && (!window.is_window_hovered() || self.tab != Tab::Brightness || !self.connected);
+        if left {
+            self.set_over_thumbnails(false, cx);
+        }
+        // Nor when a stale row takes a thumbnail's place.
+        let gone = self.hovered_thumbnail.is_some_and(|(source, _)| {
+            let unchanged = match source {
+                Source::Webcam => self.webcam_unchanged_polls,
+                Source::Screen => self.screen_unchanged_polls,
+            };
+            unchanged >= STALE_AFTER_POLLS
+        });
+        if gone {
+            self.hovered_thumbnail = None;
+            self.refresh_preview(cx);
+        }
+        let locked = self.locked_thumbnail.is_some();
+        let preview = self.preview.as_ref().map(|(image, (width, height), _)| {
+            div()
+                .absolute()
+                .left(PREVIEW_MARGIN)
+                .top(room_top)
+                .w(room.width)
+                .h(room.height)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .id("thumbnail-preview")
+                        .shadow_lg()
+                        // Only reachable once the pointer has left the rows,
+                        // when it's the locked one that shows.
+                        .when(locked, |preview| {
+                            preview
+                                .cursor_pointer()
+                                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                                    this.move_hint(HintOn::Preview, event.position, cx);
+                                }))
+                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                    if !hovered {
+                                        this.leave_hint(HintOn::Preview, cx);
+                                    }
+                                }))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                this.leave_hint(HintOn::Preview, cx);
+                                this.locked_thumbnail = None;
+                                this.request_preview();
+                                this.refresh_preview(cx);
+                                cx.notify();
+                            }))
+                        })
+                        .child(
+                            img(image.clone())
+                                .w(px(*width as f32 / device))
+                                .h(px(*height as f32 / device))
+                                .object_fit(ObjectFit::Fill),
+                        ),
+                )
+        });
+
+        // Nothing says the pointer left if the window or tab did.
+        if !window.is_window_hovered() || !on_settings {
+            self.hint = None;
+            self.hint_due = None;
+        }
+        let hint = self.hint.filter(|hint| hint.shown && self.connected).and_then(|hint| {
+            let locked = self.locked_thumbnail.map(|(source, place)| {
+                HintOn::Tile(source, place.index(self.row_len(source)))
+            });
+            let text = match hint.on {
+                HintOn::Preview => locked.map(|_| "Unlock preview")?,
+                on if locked == Some(on) => "Unlock preview",
+                _ => "Lock preview",
+            };
+            let tooltip = click_hint(1, text)(window, cx);
+            Some(deferred(anchored().position(hint.at).snap_to_window().child(tooltip)))
+        });
 
         // The outer div fills whatever the window's actual current size is
         // (not the fixed `window_size()` constant) so the background always
@@ -3039,11 +3632,42 @@ impl Render for SettingsView {
         // the first place, but this doesn't depend on that holding. The tab bar and status bar keep their own fixed heights
         // and the content between them scrolls, so a window shorter than
         // `window_size()` scrolls the settings rather than clipping a bar.
-        // Per-row minimum sizes (`row_min_width`, `THUMBNAIL_HEIGHT`) keep
+        // Per-row minimum sizes (`row_min_width`, `thumbnail_height`) keep
         // sparse content — a stale row's one-line message — from shrinking
         // the window itself.
+
+        // Pulled from the active theme (not a hard-coded dark palette ported
+        // from the old egui window) so picking a theme in the picker actually
+        // reskins the app, not just the picker itself — or, with the "Use
+        // titlebar background color" switch on, from KDE's own titlebar color
+        // instead (see `detect_kde_titlebar_bg`), falling back to the theme's
+        // background if that switch is on but detection fails.
+        let background = if self.use_titlebar_bg {
+            detect_kde_titlebar_bg()
+                .map(Background::from)
+                .unwrap_or_else(|| Background::from(cx.theme().background))
+        } else {
+            Background::from(cx.theme().background)
+        };
+        // Painted over rather than hidden piece by piece, which also keeps
+        // clicks off the controls that can't be seen.
+        let blank = (on_settings
+            && self.connected
+            && (self.over_thumbnails || self.locked_thumbnail.is_some()))
+        .then(|| {
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .w_full()
+                .h(self.captured_top.get())
+                .bg(background)
+                .occlude()
+        });
+
         div()
         .size_full()
+        .relative()
         .flex()
         .flex_col()
         .child(self.tab_bar(cx))
@@ -3052,20 +3676,7 @@ impl Render for SettingsView {
             .flex_1()
             .min_h(px(0.))
             .w_full()
-            // Pulled from the active theme (not a hard-coded dark palette
-            // ported from the old egui window) so picking a theme in the
-            // picker actually reskins the app, not just the picker itself —
-            // or, with the "Use titlebar background color" switch on,
-            // from KDE's own titlebar color instead (see
-            // `detect_kde_titlebar_bg`), falling back to the theme's
-            // background if that switch is on but detection fails.
-            .bg(if self.use_titlebar_bg {
-                detect_kde_titlebar_bg()
-                    .map(Background::from)
-                    .unwrap_or_else(|| Background::from(cx.theme().background))
-            } else {
-                Background::from(cx.theme().background)
-            })
+            .bg(background)
             .text_color(cx.theme().foreground)
             .when(self.tab == Tab::Brightness, |content| content.child(
             div()
@@ -3076,6 +3687,15 @@ impl Render for SettingsView {
             .gap_4()
             .p_4()
             .overflow_y_scroll()
+            .child({
+                let value = decimal_text(self.smoothing.read(cx).value().end());
+                let slider = focusable_slider(
+                    &self.smoothing_focus,
+                    self.smoothing.clone(),
+                    Slider::new(&self.smoothing),
+                );
+                labeled_row("Smoothing", None, slider, value)
+            })
             .child({
                 let v = self.brightness_range.read(cx).value();
                 let stacked = div().flex_1().child(range_slider(
@@ -3097,41 +3717,150 @@ impl Render for SettingsView {
                 let slider = focusable_slider(
                     &self.bias_focus,
                     self.bias.clone(),
-                    Slider::new(&self.bias),
+                    Slider::new(&self.bias)
+                        .vertical()
+                        .h(CURVE_PLOT_HEIGHT - CURVE_INSET * 2.0),
                 );
-                labeled_row("Bias (Dim ↔ Bright)", None, slider, value)
-            })
-            .child(self.curve_graph(cx))
-            .child({
-                let value = decimal_text(self.smoothing.read(cx).value().end());
-                let slider = focusable_slider(
-                    &self.smoothing_focus,
-                    self.smoothing.clone(),
-                    Slider::new(&self.smoothing),
-                );
-                labeled_row("Smoothing", None, slider, value)
+                // The track spans the plotted square, and the value sits level
+                // with the labels under the graph, clear of the thumb. As
+                // narrow as its label, which then ends where the range
+                // slider's value does.
+                let column = div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .w(px(28.0))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .h(CURVE_HEADER_HEIGHT)
+                            .flex()
+                            .items_center()
+                            .text_sm()
+                            .child("Bias"),
+                    )
+                    .child(
+                        div()
+                            .mt(CURVE_ROW_GAP + CURVE_INSET)
+                            .h(CURVE_PLOT_HEIGHT - CURVE_INSET * 2.0)
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            // Every first press starts over; only one on the
+                            // thumb (below) can begin a double-click.
+                            .capture_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, _, _| {
+                                if e.click_count == 1 {
+                                    this.bias_thumb_pressed = false;
+                                }
+                            }))
+                            .child(slider)
+                            // Over the library's thumb, which has no hook for
+                            // clicks. A first click on the track brings the
+                            // thumb under the pointer, so the second lands
+                            // here too and mustn't count.
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .bottom(relative(self.bias.read(cx).percentage().end))
+                                    .mb(BIAS_THUMB_SIZE * -0.5)
+                                    .flex()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .id("bias-thumb")
+                                            .size(BIAS_THUMB_SIZE)
+                                            .tooltip(click_hint(2, "Reset to 1.00"))
+                                            .capture_any_mouse_down(cx.listener(
+                                                |this, e: &MouseDownEvent, window, cx| {
+                                                    if e.button != MouseButton::Left {
+                                                        return;
+                                                    }
+                                                    if e.click_count == 1 {
+                                                        this.bias_thumb_pressed = true;
+                                                    } else if e.click_count == 2
+                                                        && this.bias_thumb_pressed
+                                                    {
+                                                        this.reset_bias(window, cx);
+                                                        cx.stop_propagation();
+                                                    }
+                                                },
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(div().mt(CURVE_INSET + CURVE_ROW_GAP).text_xs().child(value));
+                div()
+                    .flex()
+                    .gap_4()
+                    .child(self.curve_graph(cx))
+                    .child(column)
             })
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .relative()
+                    .child({
+                        let top = Rc::clone(&self.captured_top);
+                        canvas(move |bounds, _, _| top.set(bounds.top()), |_, _, _, _| {})
+                            .absolute()
+                            .size_full()
+                    })
                     .child(section_heading("Captured brightness"))
                     .child(
-                        Button::new("connect")
-                            .label(connect_label)
-                            .disabled(!shm_available)
-                            .with_variant(if connected {
-                                ButtonVariant::Ghost
-                            } else {
-                                ButtonVariant::Default
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .when(connected, |row| {
+                                row.child(
+                                    div()
+                                        .track_focus(&self.color_focus)
+                                        .capture_any_mouse_down({
+                                            let handle = self.color_focus.clone();
+                                            move |_, window, cx| window.focus(&handle, cx)
+                                        })
+                                        .on_key_down(cx.listener(
+                                            |this, event: &KeyDownEvent, _, cx| {
+                                                if matches!(
+                                                    event.keystroke.key.as_str(),
+                                                    "enter" | "space"
+                                                ) {
+                                                    let color = !this.color_thumbnails;
+                                                    this.set_color_thumbnails(color, cx);
+                                                }
+                                            },
+                                        ))
+                                        .child(
+                                            Switch::new("color-thumbnails")
+                                                .checked(self.color_thumbnails)
+                                                .label("Color")
+                                                .on_change(cx.listener(|this, checked, _, cx| {
+                                                    this.set_color_thumbnails(*checked, cx);
+                                                })),
+                                        ),
+                                )
                             })
-                            .track_focus(&self.connect_focus)
-                            .on_click(cx.listener(move |this, _event, window, cx| {
-                                this.set_connected(!connected);
-                                window.focus(&this.connect_focus, cx);
-                                cx.notify();
-                            })),
+                            .child(
+                                Button::new("connect")
+                                    .label(connect_label)
+                                    .w(CONNECT_WIDTH)
+                                    .disabled(!shm_available)
+                                    .with_variant(if connected {
+                                        ButtonVariant::Ghost
+                                    } else {
+                                        ButtonVariant::Default
+                                    })
+                                    .track_focus(&self.connect_focus)
+                                    .on_click(cx.listener(move |this, _event, window, cx| {
+                                        this.set_connected(!connected);
+                                        window.focus(&this.connect_focus, cx);
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
             .child(capture_rows(
@@ -3139,7 +3868,21 @@ impl Render for SettingsView {
                 self.connected && self.webcam_unchanged_polls >= STALE_AFTER_POLLS,
                 &self.screen_images,
                 self.connected && self.screen_unchanged_polls >= STALE_AFTER_POLLS,
+                [
+                    thumbnail_height(&self.webcam_thumbs, Source::Webcam),
+                    thumbnail_height(&self.screen_thumbs, Source::Screen),
+                ],
+                (
+                    [Source::Webcam, Source::Screen].map(|row| {
+                        self.locked_thumbnail
+                            .filter(|(source, _)| *source == row)
+                            .map(|(_, place)| place.index(self.row_len(row)))
+                    }),
+                    cx.theme().primary,
+                ),
                 placeholder_bg,
+                self.thumbnail_count,
+                &cx.entity(),
             ))),
             )
             .when(self.tab == Tab::Battery, |content| {
@@ -3190,6 +3933,27 @@ impl Render for SettingsView {
             }),
         )
         .child(self.status_bar(cx))
+        .children(blank)
+        .children(preview)
+        .children(hint)
+    }
+}
+
+/// A tooltip saying what `clicks` of the left button do.
+fn click_hint(
+    clicks: usize,
+    text: &'static str,
+) -> impl Fn(&mut Window, &mut App) -> gpui_kit::AnyView + 'static {
+    move |window, cx| {
+        Tooltip::element(move |_, _| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .children((0..clicks).map(|_| Icon::new(IconName::MouseLeft).small()))
+                .child(text)
+        })
+        .build(window, cx)
     }
 }
 
@@ -3244,4 +4008,23 @@ fn pct_text(value: f32) -> String {
 
 fn decimal_text(value: f32) -> String {
     format!("{value:.2}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Place;
+
+    #[test]
+    fn a_locked_thumbnail_keeps_its_place_as_the_row_changes() {
+        // The 4th of 10 moves in as the row narrows, and back out again.
+        let place = Place::of(3, 10);
+        assert_eq!([10, 7, 5, 7, 10].map(|n| place.index(n)), [3, 2, 1, 2, 3]);
+        // The two at each end stay there.
+        for (index, at_20) in [(0, 0), (1, 1), (8, 18), (9, 19)] {
+            assert_eq!(Place::of(index, 10).index(20), at_20);
+        }
+        // One in the middle never turns into an end.
+        assert_eq!(Place::of(2, 32).index(5), 1);
+        assert_eq!(Place::of(29, 32).index(5), 3);
+    }
 }

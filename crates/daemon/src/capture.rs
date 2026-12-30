@@ -23,7 +23,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use anyhow::{Context, Result};
 use ash::vk;
 use nitwit_common::log::{self, EventData};
-use nitwit_common::GrayThumb;
+use nitwit_common::Thumb;
 use pipewire as pw;
 use pw::spa;
 use spa::param::format::{FormatProperties, MediaSubtype, MediaType};
@@ -33,6 +33,7 @@ use spa::pod::{object, property, Object, Pod, Property, PropertyFlags};
 use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Rectangle};
 
 use crate::portal;
+use crate::Captured;
 use crate::suspend;
 
 const DRM_FORMAT_MOD_INVALID: i64 = 0x00ff_ffff_ffff_ffffu64 as i64;
@@ -47,7 +48,7 @@ const CAPTURED_BRIGHTNESS_THUMB_MAX_DIM: u32 = 160;
 /// only exists to hand out [`content_luma`](Self::content_luma) reads.
 pub struct LiveScreenCapture {
     luma: Arc<AtomicU64>,
-    captured_brightness_thumbs: Arc<Mutex<Vec<GrayThumb>>>,
+    thumbs: Arc<SharedThumbs>,
     captured_brightness_enabled: Arc<AtomicBool>,
 }
 
@@ -64,12 +65,12 @@ impl LiveScreenCapture {
     /// caller must warn the user before calling this.
     pub fn start() -> Result<Self> {
         let luma = Arc::new(AtomicU64::new(f64::to_bits(128.0)));
-        let captured_brightness_thumbs = Arc::new(Mutex::new(Vec::new()));
+        let thumbs = Arc::new(SharedThumbs::default());
         let captured_brightness_enabled = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
 
         let thread_luma = Arc::clone(&luma);
-        let thread_thumbs = Arc::clone(&captured_brightness_thumbs);
+        let thread_thumbs = Arc::clone(&thumbs);
         let thread_enabled = Arc::clone(&captured_brightness_enabled);
         std::thread::Builder::new()
             .name("nitwit-screen-capture".into())
@@ -89,7 +90,7 @@ impl LiveScreenCapture {
 
         Ok(Self {
             luma,
-            captured_brightness_thumbs,
+            thumbs,
             captured_brightness_enabled,
         })
     }
@@ -103,16 +104,40 @@ impl LiveScreenCapture {
 
     /// Turns the extra captured-brightness-thumbnail extraction on or off. Takes effect on
     /// the next captured frame.
-    pub fn set_captured_brightness_enabled(&self, enabled: bool) {
+    pub fn set_captured_brightness_enabled(
+        &self,
+        enabled: bool,
+        color: bool,
+        preview: Option<(u32, u32)>,
+    ) {
+        let packed = preview.map_or(0, |(w, h)| u64::from(w) << 32 | u64::from(h));
+        self.thumbs.preview.store(packed, Ordering::Relaxed);
+        self.thumbs.color.store(color, Ordering::Relaxed);
         self.captured_brightness_enabled.store(enabled, Ordering::Relaxed);
     }
 
-    /// The most recent mip-chain thumbnails, first (full-res) to last (1x1).
-    /// Empty until captured-brightness extraction has been enabled and a frame has made it
+    /// What the latest frame provides for the display. None until
+    /// captured-brightness extraction has been enabled and a frame has made it
     /// through since.
-    pub fn captured_brightness_thumbnails(&self) -> Vec<GrayThumb> {
-        self.captured_brightness_thumbs.lock().unwrap().clone()
+    pub fn captured_brightness_thumbnails(&self) -> Option<Captured> {
+        self.thumbs.latest.lock().unwrap().clone()
     }
+
+    /// Changes whenever new thumbnails are stored.
+    pub fn generation(&self) -> u64 {
+        self.thumbs.generation.load(Ordering::Relaxed)
+    }
+}
+
+/// What the capture thread and its readers share about thumbnails.
+#[derive(Default)]
+struct SharedThumbs {
+    latest: Mutex<Option<Captured>>,
+    /// The preview size wanted, width in the high half; 0 for none.
+    preview: AtomicU64,
+    generation: AtomicU64,
+    /// Whether the finest one is wanted in color.
+    color: AtomicBool,
 }
 
 /// `DRM_FORMAT_MOD_LINEAR`: rows one after another, no tiling or compression.
@@ -345,9 +370,80 @@ struct CapturedBrightnessSlot {
     level: u32,
     extent: vk::Extent3D,
     image: vk::Image,
-    _memory: vk::DeviceMemory,
+    memory: vk::DeviceMemory,
     ptr: *mut u8,
     layout: vk::SubresourceLayout,
+    /// Whether it has been blitted into, and so has a layout to leave.
+    used: bool,
+}
+
+impl CapturedBrightnessSlot {
+    /// A host-readable `size` image, to be filled from the mip `level`.
+    fn new(gpu: &GpuContext, format: vk::Format, level: u32, size: (u32, u32)) -> Result<Self> {
+        let device = &gpu.device;
+        let extent = vk::Extent3D { width: size.0, height: size.1, depth: 1 };
+        let image = unsafe {
+            device.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(extent)
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::LINEAR)
+                    .usage(vk::ImageUsageFlags::TRANSFER_DST)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )?
+        };
+        let requirements = unsafe { device.get_image_memory_requirements(image) };
+        let memory_type = gpu.find_memory_type(
+            requirements.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        let memory = unsafe {
+            device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(requirements.size)
+                    .memory_type_index(memory_type),
+                None,
+            )?
+        };
+        unsafe { device.bind_image_memory(image, memory, 0)? };
+        let layout = unsafe {
+            device.get_image_subresource_layout(
+                image,
+                vk::ImageSubresource {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    array_layer: 0,
+                },
+            )
+        };
+        let ptr = unsafe {
+            device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?
+        } as *mut u8;
+        Ok(Self { level, extent, image, memory, ptr, layout, used: false })
+    }
+
+    /// Frees it; the GPU must be done with it.
+    fn destroy(self, gpu: &GpuContext) {
+        unsafe {
+            gpu.device.destroy_image(self.image, None);
+            gpu.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+/// The smallest mip level still at least `size` on both sides, so that
+/// blitting from it to `size` shrinks by less than half and skips no pixels.
+fn source_level(extent: (u32, u32), levels: u32, size: (u32, u32)) -> u32 {
+    (1..levels)
+        .take_while(|&l| (extent.0 >> l) >= size.0 && (extent.1 >> l) >= size.1)
+        .last()
+        .unwrap_or(0)
 }
 
 /// The persistent per-session pipeline: the device-local mip chain, the
@@ -363,12 +459,13 @@ struct MipPipeline {
     readback_ptr: *mut u8,
     readback_layout: vk::SubresourceLayout,
     captured_brightness_slots: Vec<CapturedBrightnessSlot>,
-    captured_brightness_thumbs: Arc<Mutex<Vec<GrayThumb>>>,
+    thumbs: Arc<SharedThumbs>,
     captured_brightness_enabled: Arc<AtomicBool>,
     command_buffer: vk::CommandBuffer,
     fence: vk::Fence,
     first_frame: bool,
-    captured_brightness_first_frame: bool,
+    /// The hover preview's image, made when first wanted at its size.
+    preview_slot: Option<CapturedBrightnessSlot>,
 }
 
 impl MipPipeline {
@@ -377,7 +474,7 @@ impl MipPipeline {
         format: vk::Format,
         width: u32,
         height: u32,
-        captured_brightness_thumbs: Arc<Mutex<Vec<GrayThumb>>>,
+        thumbs: Arc<SharedThumbs>,
         captured_brightness_enabled: Arc<AtomicBool>,
     ) -> Result<Self> {
         let device = &gpu.device;
@@ -474,73 +571,20 @@ impl MipPipeline {
             )?
         } as *mut u8;
 
-        let captured_brightness_slots = nitwit_common::pick_captured_brightness_levels(levels)
-            .into_iter()
-            .map(|level| {
-                let native = vk::Extent3D {
-                    width: (width >> level).max(1),
-                    height: (height >> level).max(1),
-                    depth: 1,
-                };
-                let (tw, th) = fit_within(native.width, native.height, CAPTURED_BRIGHTNESS_THUMB_MAX_DIM);
-                let extent = vk::Extent3D {
-                    width: tw,
-                    height: th,
-                    depth: 1,
-                };
-                let image = unsafe {
-                    device.create_image(
-                        &vk::ImageCreateInfo::default()
-                            .image_type(vk::ImageType::TYPE_2D)
-                            .format(format)
-                            .extent(extent)
-                            .mip_levels(1)
-                            .array_layers(1)
-                            .samples(vk::SampleCountFlags::TYPE_1)
-                            .tiling(vk::ImageTiling::LINEAR)
-                            .usage(vk::ImageUsageFlags::TRANSFER_DST)
-                            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-                            .initial_layout(vk::ImageLayout::UNDEFINED),
-                        None,
-                    )?
-                };
-                let requirements = unsafe { device.get_image_memory_requirements(image) };
-                let memory_type = gpu.find_memory_type(
-                    requirements.memory_type_bits,
-                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-                )?;
-                let memory = unsafe {
-                    device.allocate_memory(
-                        &vk::MemoryAllocateInfo::default()
-                            .allocation_size(requirements.size)
-                            .memory_type_index(memory_type),
-                        None,
-                    )?
-                };
-                unsafe { device.bind_image_memory(image, memory, 0)? };
-                let layout = unsafe {
-                    device.get_image_subresource_layout(
-                        image,
-                        vk::ImageSubresource {
-                            aspect_mask: vk::ImageAspectFlags::COLOR,
-                            mip_level: 0,
-                            array_layer: 0,
-                        },
-                    )
-                };
-                let ptr = unsafe {
-                    device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?
-                } as *mut u8;
-                Ok(CapturedBrightnessSlot {
-                    level,
-                    extent,
-                    image,
-                    _memory: memory,
-                    ptr,
-                    layout,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        // Only what the display is made from: the first thumbnail, filled from
+        // the level just above its size, then each level shown as it is.
+        let dim = CAPTURED_BRIGHTNESS_THUMB_MAX_DIM;
+        let finest = fit_within(width, height, dim);
+        let mut captured_brightness_slots = vec![CapturedBrightnessSlot::new(
+            gpu,
+            format,
+            source_level((width, height), levels, finest),
+            finest,
+        )?];
+        for level in nitwit_common::tile_levels((width, height)) {
+            let size = nitwit_common::mip_size((width, height), level);
+            captured_brightness_slots.push(CapturedBrightnessSlot::new(gpu, format, level, size)?);
+        }
 
         let command_buffer = unsafe {
             device.allocate_command_buffers(
@@ -563,12 +607,12 @@ impl MipPipeline {
             readback_ptr,
             readback_layout,
             captured_brightness_slots,
-            captured_brightness_thumbs,
+            thumbs,
             captured_brightness_enabled,
             command_buffer,
             fence,
             first_frame: true,
-            captured_brightness_first_frame: true,
+            preview_slot: None,
         })
     }
 
@@ -582,6 +626,20 @@ impl MipPipeline {
         luma: &AtomicU64,
     ) -> Result<()> {
         let device = &gpu.device;
+        let packed = self.thumbs.preview.load(Ordering::Relaxed);
+        let source = (self.extent.width, self.extent.height);
+        let wanted = (packed != 0)
+            .then(|| nitwit_common::fit_size(source, ((packed >> 32) as u32, packed as u32)));
+        let have = self.preview_slot.as_ref().map(|s| (s.extent.width, s.extent.height));
+        if wanted != have {
+            if let Some(slot) = self.preview_slot.take() {
+                slot.destroy(gpu);
+            }
+            if let Some(size) = wanted {
+                let level = source_level(source, self.levels, size);
+                self.preview_slot = Some(CapturedBrightnessSlot::new(gpu, self.format, level, size)?);
+            }
+        }
         unsafe { device.reset_fences(std::slice::from_ref(&self.fence))? };
         unsafe {
             device
@@ -761,8 +819,8 @@ impl MipPipeline {
         // but only when something actually wants to see them.
         let captured_brightness_enabled = self.captured_brightness_enabled.load(Ordering::Relaxed);
         if captured_brightness_enabled {
-            for slot in &self.captured_brightness_slots {
-                let (slot_old_layout, slot_old_access) = if self.captured_brightness_first_frame {
+            for slot in self.captured_brightness_slots.iter().chain(&self.preview_slot) {
+                let (slot_old_layout, slot_old_access) = if !slot.used {
                     (vk::ImageLayout::UNDEFINED, vk::AccessFlags::empty())
                 } else {
                     (vk::ImageLayout::GENERAL, vk::AccessFlags::HOST_READ)
@@ -926,43 +984,54 @@ impl MipPipeline {
         luma.store(value.to_bits(), Ordering::Relaxed);
 
         if captured_brightness_enabled {
-            let thumbs = self
-                .captured_brightness_slots
-                .iter()
-                .map(|slot| {
-                    let width = slot.extent.width;
-                    let height = slot.extent.height;
-                    let mut pixels = vec![0u8; (width * height) as usize];
-                    for y in 0..height {
-                        let row = unsafe {
-                            std::slice::from_raw_parts(
-                                slot.ptr.add(
-                                    (slot.layout.offset + y as u64 * slot.layout.row_pitch)
-                                        as usize,
-                                ),
-                                width as usize * 4,
-                            )
-                        };
-                        for x in 0..width as usize {
-                            let px = &row[x * 4..x * 4 + 4];
-                            let (r, g, b) = match self.format {
+            let color = self.thumbs.color.load(Ordering::Relaxed);
+            let format = self.format;
+            // The finest is the first slot; the levels after it are always gray.
+            let read = |slot: &CapturedBrightnessSlot, color: bool| {
+                let width = slot.extent.width as usize;
+                let height = slot.extent.height;
+                let mut pixels =
+                    Vec::with_capacity(width * height as usize * Thumb::bytes_per_pixel(color));
+                for y in 0..height {
+                    let row = unsafe {
+                        std::slice::from_raw_parts(
+                            slot.ptr.add(
+                                (slot.layout.offset + y as u64 * slot.layout.row_pitch) as usize,
+                            ),
+                            width * 4,
+                        )
+                    };
+                    match (color, format) {
+                        // Already in the order the app draws.
+                        (true, vk::Format::B8G8R8A8_UNORM) => pixels.extend_from_slice(row),
+                        (true, _) => {
+                            for px in row.chunks_exact(4) {
+                                pixels.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                            }
+                        }
+                        (false, _) => pixels.extend(row.chunks_exact(4).map(|px| {
+                            let (r, g, b) = match format {
                                 vk::Format::B8G8R8A8_UNORM => (px[2], px[1], px[0]),
                                 vk::Format::R8G8B8A8_UNORM => (px[0], px[1], px[2]),
                                 _ => (px[0], px[0], px[0]),
                             };
-                            pixels[y as usize * width as usize + x] =
-                                (0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64) as u8;
-                        }
+                            (0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64) as u8
+                        })),
                     }
-                    GrayThumb {
-                        width,
-                        height,
-                        pixels,
-                    }
-                })
-                .collect();
-            *self.captured_brightness_thumbs.lock().unwrap() = thumbs;
-            self.captured_brightness_first_frame = false;
+                }
+                Thumb { width: slot.extent.width, height, color, pixels }
+            };
+            if let Some((finest, levels)) = self.captured_brightness_slots.split_first() {
+                *self.thumbs.latest.lock().unwrap() = Some(Captured {
+                    finest: read(finest, color),
+                    levels: levels.iter().map(|slot| read(slot, false)).collect(),
+                    preview: self.preview_slot.as_ref().map(|slot| read(slot, color)),
+                });
+                self.thumbs.generation.fetch_add(1, Ordering::Relaxed);
+            }
+            for slot in self.captured_brightness_slots.iter_mut().chain(&mut self.preview_slot) {
+                slot.used = true;
+            }
         }
 
         unsafe {
@@ -983,7 +1052,7 @@ struct UserData<'g> {
     gpu: &'g GpuContext,
     pipeline: Option<MipPipeline>,
     luma: Arc<AtomicU64>,
-    captured_brightness_thumbs: Arc<Mutex<Vec<GrayThumb>>>,
+    thumbs: Arc<SharedThumbs>,
     captured_brightness_enabled: Arc<AtomicBool>,
     ready_tx: Option<mpsc::Sender<Result<()>>>,
 }
@@ -1001,7 +1070,7 @@ struct UserData<'g> {
 /// don't block anything.
 fn run(
     luma: Arc<AtomicU64>,
-    captured_brightness_thumbs: Arc<Mutex<Vec<GrayThumb>>>,
+    thumbs: Arc<SharedThumbs>,
     captured_brightness_enabled: Arc<AtomicBool>,
     ready_tx: mpsc::Sender<Result<()>>,
 ) -> Result<()> {
@@ -1018,7 +1087,7 @@ fn run(
         let (result, rx) = run_session(
             &gpu,
             &luma,
-            &captured_brightness_thumbs,
+            &thumbs,
             &captured_brightness_enabled,
             &mut ready_tx,
             resume_rx,
@@ -1049,7 +1118,7 @@ fn run(
 fn run_session(
     gpu: &GpuContext,
     luma: &Arc<AtomicU64>,
-    captured_brightness_thumbs: &Arc<Mutex<Vec<GrayThumb>>>,
+    thumbs: &Arc<SharedThumbs>,
     captured_brightness_enabled: &Arc<AtomicBool>,
     ready_tx: &mut Option<mpsc::Sender<Result<()>>>,
     resume_rx: pw::channel::Receiver<()>,
@@ -1077,7 +1146,7 @@ fn run_session(
         })
     };
 
-    let result = run_stream(gpu, luma, captured_brightness_thumbs, captured_brightness_enabled, ready_tx, &mainloop, session);
+    let result = run_stream(gpu, luma, thumbs, captured_brightness_enabled, ready_tx, &mainloop, session);
     (result, attached_resume.deattach())
 }
 
@@ -1087,7 +1156,7 @@ fn run_session(
 fn run_stream(
     gpu: &GpuContext,
     luma: &Arc<AtomicU64>,
-    captured_brightness_thumbs: &Arc<Mutex<Vec<GrayThumb>>>,
+    thumbs: &Arc<SharedThumbs>,
     captured_brightness_enabled: &Arc<AtomicBool>,
     ready_tx: &mut Option<mpsc::Sender<Result<()>>>,
     mainloop: &pw::main_loop::MainLoopRc,
@@ -1150,7 +1219,7 @@ fn run_stream(
         gpu,
         pipeline: None,
         luma: Arc::clone(luma),
-        captured_brightness_thumbs: Arc::clone(captured_brightness_thumbs),
+        thumbs: Arc::clone(thumbs),
         captured_brightness_enabled: Arc::clone(captured_brightness_enabled),
         ready_tx: ready_tx.take(),
     };
@@ -1204,7 +1273,7 @@ fn run_stream(
                 vk_format,
                 size.width,
                 size.height,
-                Arc::clone(&user_data.captured_brightness_thumbs),
+                Arc::clone(&user_data.thumbs),
                 Arc::clone(&user_data.captured_brightness_enabled),
             ) {
                 Ok(pipeline) => {

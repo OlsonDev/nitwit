@@ -370,38 +370,78 @@ pub fn target_fraction(ambient_luma: f64, content_luma: f64, cfg: &Config) -> f6
     (max_frac - dim * (max_frac - min_frac)).clamp(min_frac, max_frac)
 }
 
-/// One stage of a brightness-averaging pyramid (webcam or screen), as a
-/// single-channel grayscale image — for the app window's captured-brightness
-/// display, not for any brightness computation itself.
+/// One thumbnail of the captured-brightness display — not for any brightness
+/// computation itself.
 #[derive(Debug, Clone)]
-pub struct GrayThumb {
+pub struct Thumb {
     pub width: u32,
     pub height: u32,
-    /// Row-major, one byte per pixel.
+    /// Full color, as BGRA, instead of one gray byte per pixel.
+    pub color: bool,
+    /// Row-major.
     pub pixels: Vec<u8>,
 }
 
-/// Picks 5 level indices out of `0..levels` to show as captured-brightness
-/// thumbnails — used by both the screen's GPU mip chain and the webcam's CPU
-/// pyramid, so the two rows of thumbnails line up on comparable detail levels.
-///
-/// Plain even spacing (`i * (levels - 1) / 4`) puts the 2nd thumbnail too
-/// close in resolution to the 1st to look meaningfully different. Instead:
-/// the 1st and 5th stay at the very first and very last level; the 2nd jumps
-/// to where plain even spacing would have put the *3rd* (skipping the
-/// unhelpfully-similar one); the 4th stays at plain even spacing's 4th; and
-/// the 3rd fills the resulting gap, at the midpoint between the (new) 2nd
-/// and 4th.
-pub fn pick_captured_brightness_levels(levels: u32) -> Vec<u32> {
-    const COUNT: u32 = 5;
-    if levels <= COUNT {
-        return (0..levels).collect();
+impl Thumb {
+    pub fn bytes_per_pixel(color: bool) -> usize {
+        if color { 4 } else { 1 }
     }
-    let last = levels - 1;
-    let even = |i: u32| i * last / (COUNT - 1); // the old plain even-spacing formula
-    let (second, fourth) = (even(2), even(3));
-    let third = (second + fourth + 1) / 2;
-    vec![0, second, third, fourth, last]
+}
+
+/// One of the two things brightness is read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Webcam,
+    Screen,
+}
+
+/// The largest `source`-shaped size within `max`, never larger than `source`.
+pub fn fit_size(source: (u32, u32), max: (u32, u32)) -> (u32, u32) {
+    let scale = (f64::from(max.0) / f64::from(source.0))
+        .min(f64::from(max.1) / f64::from(source.1))
+        .min(1.0);
+    let side = |s: u32| ((f64::from(s) * scale).round() as u32).max(1);
+    (side(source.0), side(source.1))
+}
+
+/// The size of mip level `level` of a `size` image.
+pub fn mip_size(size: (u32, u32), level: u32) -> (u32, u32) {
+    ((size.0 >> level).max(1), (size.1 >> level).max(1))
+}
+
+/// The widest mip level a blurry thumbnail is made from, which is the width
+/// they are drawn at.
+const TILE_MAX_WIDTH: u32 = 120;
+
+/// The fewest rows worth showing before the 1×1 level.
+const TILE_MIN_HEIGHT: u32 = 3;
+
+/// The mip levels of a `source`-sized image that are shown as thumbnails,
+/// finest first.
+pub fn tile_levels(source: (u32, u32)) -> std::ops::Range<u32> {
+    let first = (0..31).find(|&l| mip_size(source, l).0 <= TILE_MAX_WIDTH).unwrap_or(0);
+    let end = (first..31).find(|&l| mip_size(source, l).1 < TILE_MIN_HEIGHT).unwrap_or(31);
+    first..end
+}
+
+/// A row of at most `count` thumbnails: `finest`, then mip `levels` spread
+/// evenly from the first to the last, then the 1×1 `single`. Every one after
+/// `finest` is a level as it is, so a row is never longer than there are.
+pub fn thumbnail_steps(finest: Thumb, levels: &[Thumb], single: Thumb, count: usize) -> Vec<Thumb> {
+    let steps = count.saturating_sub(2).min(levels.len());
+    let mut out = vec![finest];
+    out.extend((0..steps).map(|i| {
+        let span = levels.len() - 1;
+        // Rounded to the nearest; a lone step takes the middle.
+        let at = match steps {
+            1 => span / 2,
+            _ => (i * span + (steps - 1) / 2) / (steps - 1),
+        };
+        levels[at].clone()
+    }));
+    out.push(single);
+    out.truncate(count);
+    out
 }
 
 #[cfg(test)]
@@ -449,6 +489,31 @@ mod tests {
         assert!((target_fraction(0.0, 255.0, &cfg) - 0.35).abs() < 1e-9);
         let unbiased = Config { bias: 1.0, ..cfg.clone() };
         assert!(target_fraction(0.0, 128.0, &cfg) < target_fraction(0.0, 128.0, &unbiased));
+    }
+
+    #[test]
+    fn thumbnails_are_mip_levels_as_they_are() {
+        let sizes = |source| {
+            tile_levels(source).map(|l| mip_size(source, l)).collect::<Vec<_>>()
+        };
+        let screen = sizes((3200, 2000));
+        assert_eq!(screen, [(100, 62), (50, 31), (25, 15), (12, 7), (6, 3)]);
+        assert_eq!(sizes((1920, 1080)), [(120, 67), (60, 33), (30, 16), (15, 8), (7, 4)]);
+        let gray = |(width, height): (u32, u32)| Thumb {
+            width,
+            height,
+            color: false,
+            pixels: vec![7; (width * height) as usize],
+        };
+        let levels: Vec<_> = screen.iter().copied().map(gray).collect();
+        let widths = |count| {
+            let row = thumbnail_steps(gray((160, 100)), &levels, gray((1, 1)), count);
+            row.iter().map(|t| t.width).collect::<Vec<_>>()
+        };
+        assert_eq!(widths(5), [160, 100, 25, 6, 1]);
+        assert_eq!(widths(6), [160, 100, 50, 12, 6, 1]);
+        assert_eq!(widths(7), [160, 100, 50, 25, 12, 6, 1]);
+        assert_eq!(widths(32), widths(7));
     }
 
     #[test]

@@ -177,10 +177,17 @@ The brightness range fixes both ends: a black screen or a bright room gets the
 maximum, and a white screen in a dark room gets the minimum. The path between
 them is a curve you draw on the Brightness tab by dragging its two control points;
 **Straight** puts them back on a straight line. The target icon shows where the
-latest reading falls; hover it for the brightness that asks for.
+latest reading falls; hover it for the brightness that asks for. Below are the
+captured-brightness pyramids: the first of each row, levels of its mip chain as
+they are, and the single average. A wider window shows more of those levels. The **Color**
+switch shows the first of each in color. Point at any thumbnail to see it
+large in place of the settings above; it stays there while the pointer
+crosses the gaps. Click a thumbnail to keep it there while you do something
+else; click it again, or the large image, to let it go.
 
 **Bias** (0.2 to 1.8) bends the drawn curve without changing it: below 1 dims
-sooner, above 1 stays bright longer, and 1 is the curve as drawn.
+sooner, above 1 stays bright longer, and 1 is the curve as drawn. Double-click the
+thumb of the slider beside the graph to go back to 1.
 
 Power state matters throughout: on AC, sampling runs every 5 s; on battery it
 is throttled (every 20 s, then every 45 s below a configurable charge); below
@@ -224,15 +231,20 @@ battery.
   brightness" thumbnails when the app asks for them (a flag in shared memory,
   below), so with the window closed the extra blits and readbacks never run.
 
-**Webcam: raw `YUYV`, summed with SIMD.**
-- The camera is read as uncompressed `YUYV` through V4L2 memory-mapped buffers
-  (`v4l`). Luma is every other byte, so there is no JPEG decode, and the
-  hardware decode path is deliberately *not* used: waking a power-gated decode
-  block for a tiny image would cost more energy than it saves.
-- The mean is computed with an AVX2 kernel (`vpsadbw` on the luma bytes after
-  masking out chroma), chosen at runtime with `is_x86_feature_detected!`:
-  8.8 µs against 40.9 µs for the scalar loop on a 640×480 frame, 4.65× faster,
-  with the sums checked identical.
+**Webcam: MJPEG, decoded small.**
+- The camera is read through V4L2 memory-mapped buffers (`v4l`). While the
+  window is watching, it runs at its largest size, as MJPEG: uncompressed video
+  over USB 2 manages only about 5 frames a second at 1080p. libjpeg-turbo
+  decodes straight to an eighth of the size, which is all the reading and the
+  thumbnails need; only the hover preview pays for a larger decode.
+- With nobody watching, only the mean is wanted, so the camera switches to its
+  smallest uncompressed size, which reads the same brightness with nothing to
+  decode. On AC it is held open and read every 5 s; the screen is still read on
+  every frame.
+- Uncompressed frames are `YUYV`, whose luma is every other byte. Its mean is computed with an AVX2 kernel (`vpsadbw` on the luma
+  bytes after masking out chroma), chosen at runtime with
+  `is_x86_feature_detected!`: 8.8 µs against 40.9 µs for the scalar loop on a
+  640×480 frame, 4.65× faster, with the sums checked identical.
 - On AC a background thread keeps one stream drained, so a reading is never
   more than one frame old however rarely it is asked for (an idle V4L2 buffer
   ring fills and stalls, and the next read would be seconds stale). On battery
@@ -294,6 +306,8 @@ column store, `brightness-YYYY-MM-DD.bin`:
 Everything is Rust. Pieces that talk to the system:
 
 - **[`v4l`](https://docs.rs/v4l)**: V4L2 bindings for the webcam.
+- **[`turbojpeg`](https://docs.rs/turbojpeg)**: bindings to the system's
+  libjpeg-turbo, needed to build and run the daemon.
 - **[`zbus`](https://docs.rs/zbus)**: D-Bus client for KDE's PowerDevil,
   UPower, logind and the screen-share portal.
 - **[`pipewire`](https://docs.rs/pipewire)** and **[`ash`](https://docs.rs/ash)**:
@@ -320,7 +334,7 @@ and logs what it did, and shows it live.
 
 It is built for one setup and has not been packaged or tried elsewhere. It
 expects KDE Plasma on Wayland (PowerDevil for brightness, the ScreenCast
-portal and PipeWire for the screen), a webcam that offers raw `YUYV` (nearly every UVC
-webcam does), and a Vulkan GPU with dmabuf import; the AVX2 webcam kernel
+portal and PipeWire for the screen), a webcam that offers MJPEG or raw `YUYV` (nearly
+every UVC webcam does), libjpeg-turbo, and a Vulkan GPU with dmabuf import; the AVX2 `YUYV` kernel
 falls back to a scalar loop on CPUs without it. Only the Intel-plus-NVIDIA
 laptop it was written on has been tested.

@@ -19,16 +19,24 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use anyhow::{Context, Result};
 use memmap2::MmapMut;
 
-use crate::GrayThumb;
+use crate::{Source, Thumb};
 
-pub const MAX_THUMBS: usize = 5;
+/// The most thumbnails per source the app can ask for.
+pub const MAX_THUMBS: usize = 32;
 pub const MAX_THUMB_DIM: u32 = 160;
-const MAX_THUMB_BYTES: usize = (MAX_THUMB_DIM * MAX_THUMB_DIM) as usize;
+/// Room for a full-color (BGRA) thumbnail; gray ones leave most of it untouched.
+const MAX_THUMB_BYTES: usize = (MAX_THUMB_DIM * MAX_THUMB_DIM) as usize * 4;
+/// The largest hover preview, per side; the daemon fits within what's asked.
+pub const MAX_PREVIEW: (u32, u32) = (1920, 1200);
+const MAX_PREVIEW_BYTES: usize = (MAX_PREVIEW.0 * MAX_PREVIEW.1) as usize * 4;
+/// Set in the request word when the first thumbnail should be in color.
+const COLOR_FLAG: u32 = 1 << 16;
 
 #[repr(C)]
 struct ThumbSlot {
     width: u32,
     height: u32,
+    color: u32,
     pixels: [u8; MAX_THUMB_BYTES],
 }
 
@@ -43,6 +51,28 @@ struct Shared {
     screen_count: u32,
     webcam_slots: [ThumbSlot; MAX_THUMBS],
     screen_slots: [ThumbSlot; MAX_THUMBS],
+    /// The app's request: a bit per source wanting a preview, and the size
+    /// to fit them within.
+    preview_wanted: AtomicU32,
+    preview_max_width: AtomicU32,
+    preview_max_height: AtomicU32,
+    /// The daemon's answer, in [`Source`] order; zero width for none.
+    previews: [PreviewSlot; 2],
+}
+
+#[repr(C)]
+struct PreviewSlot {
+    width: u32,
+    height: u32,
+    color: u32,
+    pixels: [u8; MAX_PREVIEW_BYTES],
+}
+
+fn preview_index(source: Source) -> usize {
+    match source {
+        Source::Webcam => 0,
+        Source::Screen => 1,
+    }
 }
 
 /// One user session's captured-brightness region (`$XDG_RUNTIME_DIR`,
@@ -89,29 +119,100 @@ impl CapturedBrightnessShm {
         unsafe { &*addr_of!((*self.ptr()).captured_brightness_requested) }
     }
 
-    /// Read by the daemon: is the app window asking for data right now?
-    pub fn captured_brightness_requested(&self) -> bool {
-        self.captured_brightness_requested_atomic()
-            .load(Ordering::Relaxed)
-            != 0
+    /// Read by the daemon: how many thumbnails per source the app window is
+    /// asking for right now (0 if it isn't watching), and whether the first
+    /// of each should be in color.
+    pub fn requested_thumbnails(&self) -> (usize, bool) {
+        let word = self
+            .captured_brightness_requested_atomic()
+            .load(Ordering::Relaxed);
+        let count = (word & (COLOR_FLAG - 1)) as usize;
+        (count.min(MAX_THUMBS), word & COLOR_FLAG != 0)
     }
 
-    /// Set by the app window: tells the daemon whether to bother computing
-    /// the extra webcam/GPU captured-brightness data. Clear this when the
-    /// app window closes (or no longer wants to show it) so the daemon goes
-    /// back to its cheap production-only path.
-    pub fn set_captured_brightness_requested(&self, requested: bool) {
+    /// Set by the app window: tells the daemon whether to bother computing the
+    /// extra webcam/GPU captured-brightness data, how many thumbnails to make
+    /// of it, and whether the first is in color. Ask for 0 when the app window
+    /// closes (or no longer wants to show it) so the daemon goes back to its
+    /// cheap production-only path.
+    pub fn request_thumbnails(&self, count: usize, color: bool) {
+        let word = count.min(MAX_THUMBS) as u32 | if color { COLOR_FLAG } else { 0 };
         self.captured_brightness_requested_atomic()
-            .store(requested as u32, Ordering::Relaxed);
+            .store(word, Ordering::Relaxed);
+    }
+
+    /// Read by the daemon: for each source, in [`Source`] order, the size to
+    /// fit a large preview within if the app window wants one.
+    pub fn requested_previews(&self) -> [Option<(u32, u32)>; 2] {
+        // SAFETY: atomics inside the live mapping.
+        let (wanted, width, height) = unsafe {
+            let ptr = self.ptr();
+            (
+                (*addr_of!((*ptr).preview_wanted)).load(Ordering::Acquire),
+                (*addr_of!((*ptr).preview_max_width)).load(Ordering::Relaxed),
+                (*addr_of!((*ptr).preview_max_height)).load(Ordering::Relaxed),
+            )
+        };
+        let max = (width.min(MAX_PREVIEW.0), height.min(MAX_PREVIEW.1));
+        [Source::Webcam, Source::Screen].map(|source| {
+            let asked = wanted & (1 << preview_index(source)) != 0;
+            (asked && max.0 > 0 && max.1 > 0).then_some(max)
+        })
+    }
+
+    /// Set by the app window: which sources to make large previews of, in
+    /// [`Source`] order, and the size to fit them within.
+    pub fn request_previews(&self, sources: [bool; 2], (width, height): (u32, u32)) {
+        let wanted = u32::from(sources[0]) | u32::from(sources[1]) << 1;
+        // SAFETY: atomics inside the live mapping.
+        unsafe {
+            let ptr = self.ptr();
+            (*addr_of!((*ptr).preview_max_width)).store(width, Ordering::Relaxed);
+            (*addr_of!((*ptr).preview_max_height)).store(height, Ordering::Relaxed);
+            (*addr_of!((*ptr).preview_wanted)).store(wanted, Ordering::Release);
+        }
+    }
+
+    /// Changes with every snapshot written.
+    pub fn sequence(&self) -> u64 {
+        self.seq().load(Ordering::Acquire)
+    }
+
+    /// Reader side (the app window): a source's latest preview.
+    pub fn read_preview(&self, source: Source) -> Option<Thumb> {
+        loop {
+            let before = self.seq().load(Ordering::Acquire);
+            if before % 2 != 0 {
+                std::thread::yield_now();
+                continue;
+            }
+            // SAFETY: inside the live mapping; a torn read is retried below.
+            let preview = unsafe {
+                let slot = addr_of!((*self.ptr()).previews[preview_index(source)]);
+                let width = std::ptr::read_volatile(addr_of!((*slot).width));
+                let height = std::ptr::read_volatile(addr_of!((*slot).height));
+                let color = std::ptr::read_volatile(addr_of!((*slot).color)) != 0;
+                let len = (width as usize * height as usize * Thumb::bytes_per_pixel(color))
+                    .min(MAX_PREVIEW_BYTES);
+                let mut pixels = vec![0u8; len];
+                let src = addr_of!((*slot).pixels) as *const u8;
+                std::ptr::copy_nonoverlapping(src, pixels.as_mut_ptr(), len);
+                (len > 0).then_some(Thumb { width, height, color, pixels })
+            };
+            if self.seq().load(Ordering::Acquire) == before {
+                return preview;
+            }
+        }
     }
 
     /// Writer side (the daemon): publishes a fresh snapshot.
     pub fn write_snapshot(
         &self,
         webcam_luma: f64,
-        webcam_thumbs: &[GrayThumb],
+        webcam_thumbs: &[Thumb],
         screen_luma: f64,
-        screen_thumbs: &[GrayThumb],
+        screen_thumbs: &[Thumb],
+        previews: [Option<&Thumb>; 2],
     ) {
         let ptr = self.ptr();
         let seq = self.seq();
@@ -130,12 +231,28 @@ impl CapturedBrightnessShm {
                 screen_thumbs.len().min(MAX_THUMBS) as u32,
             );
         }
+        for (index, preview) in previews.into_iter().enumerate() {
+            // SAFETY: inside the live mapping, and only the daemon writes these.
+            unsafe {
+                let slot = addr_of_mut!((*ptr).previews[index]);
+                let (width, height, color) =
+                    preview.map_or((0, 0, false), |t| (t.width, t.height, t.color));
+                std::ptr::write_volatile(addr_of_mut!((*slot).width), width);
+                std::ptr::write_volatile(addr_of_mut!((*slot).height), height);
+                std::ptr::write_volatile(addr_of_mut!((*slot).color), u32::from(color));
+                if let Some(thumb) = preview {
+                    let len = thumb.pixels.len().min(MAX_PREVIEW_BYTES);
+                    let dst = addr_of_mut!((*slot).pixels) as *mut u8;
+                    std::ptr::copy_nonoverlapping(thumb.pixels.as_ptr(), dst, len);
+                }
+            }
+        }
         seq.fetch_add(1, Ordering::AcqRel); // back to even: stable again
     }
 
     /// Reader side (the app window): the latest `(webcam_luma, webcam_thumbs,
     /// screen_luma, screen_thumbs)`, retrying if a write landed mid-read.
-    pub fn read_snapshot(&self) -> (f64, Vec<GrayThumb>, f64, Vec<GrayThumb>) {
+    pub fn read_snapshot(&self) -> (f64, Vec<Thumb>, f64, Vec<Thumb>) {
         loop {
             let seq = self.seq();
             let before = seq.load(Ordering::Acquire);
@@ -162,14 +279,15 @@ impl CapturedBrightnessShm {
     }
 }
 
-unsafe fn write_slots(slots_ptr: *mut [ThumbSlot; MAX_THUMBS], thumbs: &[GrayThumb]) {
+unsafe fn write_slots(slots_ptr: *mut [ThumbSlot; MAX_THUMBS], thumbs: &[Thumb]) {
     for (i, thumb) in thumbs.iter().take(MAX_THUMBS).enumerate() {
         let slot_ptr = (slots_ptr as *mut ThumbSlot).add(i);
         let w = thumb.width.min(MAX_THUMB_DIM);
         let h = thumb.height.min(MAX_THUMB_DIM);
         std::ptr::write_volatile(addr_of_mut!((*slot_ptr).width), w);
         std::ptr::write_volatile(addr_of_mut!((*slot_ptr).height), h);
-        let n = ((w * h) as usize)
+        std::ptr::write_volatile(addr_of_mut!((*slot_ptr).color), u32::from(thumb.color));
+        let n = ((w * h) as usize * Thumb::bytes_per_pixel(thumb.color))
             .min(thumb.pixels.len())
             .min(MAX_THUMB_BYTES);
         let dst = addr_of_mut!((*slot_ptr).pixels) as *mut u8;
@@ -177,19 +295,22 @@ unsafe fn write_slots(slots_ptr: *mut [ThumbSlot; MAX_THUMBS], thumbs: &[GrayThu
     }
 }
 
-unsafe fn read_slots(slots_ptr: *const [ThumbSlot; MAX_THUMBS], count: usize) -> Vec<GrayThumb> {
+unsafe fn read_slots(slots_ptr: *const [ThumbSlot; MAX_THUMBS], count: usize) -> Vec<Thumb> {
     (0..count.min(MAX_THUMBS))
         .map(|i| {
             let slot_ptr = (slots_ptr as *const ThumbSlot).add(i);
             let width = std::ptr::read_volatile(addr_of!((*slot_ptr).width));
             let height = std::ptr::read_volatile(addr_of!((*slot_ptr).height));
-            let n = ((width * height) as usize).min(MAX_THUMB_BYTES);
+            let color = std::ptr::read_volatile(addr_of!((*slot_ptr).color)) != 0;
+            let n = ((width * height) as usize * Thumb::bytes_per_pixel(color))
+                .min(MAX_THUMB_BYTES);
             let mut pixels = vec![0u8; n];
             let src = addr_of!((*slot_ptr).pixels) as *const u8;
             std::ptr::copy_nonoverlapping(src, pixels.as_mut_ptr(), n);
-            GrayThumb {
+            Thumb {
                 width,
                 height,
+                color,
                 pixels,
             }
         })

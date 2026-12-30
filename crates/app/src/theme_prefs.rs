@@ -1,5 +1,6 @@
-//! Persisted theme choices: which theme is picked (System, or a named
-//! preset) and the picker's two override switches. Kept in its own small
+//! Persisted choices about the window itself: which theme is picked (System,
+//! or a named preset), the picker's two override switches, and whether the
+//! captured-brightness thumbnails are in color. Kept in its own small
 //! `key=value` file next to the main config rather than in `Config`, which
 //! belongs to the daemon.
 //!
@@ -22,6 +23,7 @@ pub struct ThemePrefs {
     pub theme: Option<String>,
     pub use_titlebar_bg: bool,
     pub match_switch_thumb_to_slider: bool,
+    pub color_thumbnails: bool,
 }
 
 impl ThemePrefs {
@@ -46,6 +48,7 @@ impl ThemePrefs {
                 "switch_thumb_matches_slider" => {
                     prefs.match_switch_thumb_to_slider = value == "true"
                 }
+                "color_thumbnails" => prefs.color_thumbnails = value == "true",
                 _ => {}
             }
         }
@@ -57,10 +60,11 @@ impl ThemePrefs {
             return;
         };
         let text = format!(
-            "theme={}\napp_bg_titlebar={}\nswitch_thumb_matches_slider={}\n",
+            "theme={}\napp_bg_titlebar={}\nswitch_thumb_matches_slider={}\ncolor_thumbnails={}\n",
             self.theme.as_deref().unwrap_or(""),
             self.use_titlebar_bg,
             self.match_switch_thumb_to_slider,
+            self.color_thumbnails,
         );
         if let Err(e) = std::fs::write(&path, text) {
             eprintln!("nitwit-app: failed to save {}: {e}", path.display());
