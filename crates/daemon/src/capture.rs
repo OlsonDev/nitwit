@@ -461,10 +461,10 @@ impl CapturedBrightnessSlot {
     }
 
     /// Frees it; the GPU must be done with it.
-    fn destroy(self, gpu: &GpuContext) {
+    fn destroy(self, device: &ash::Device) {
         unsafe {
-            gpu.device.destroy_image(self.image, None);
-            gpu.device.free_memory(self.memory, None);
+            device.destroy_image(self.image, None);
+            device.free_memory(self.memory, None);
         }
     }
 }
@@ -481,13 +481,16 @@ fn source_level(extent: (u32, u32), levels: u32, size: (u32, u32)) -> u32 {
 /// The persistent per-session pipeline: the device-local mip chain, the
 /// host-visible 1x1 readback target, and the one in-flight submission slot.
 struct MipPipeline {
+    /// Handles to destroy the rest with.
+    device: ash::Device,
+    command_pool: vk::CommandPool,
     extent: vk::Extent3D,
     format: vk::Format,
     levels: u32,
     mip_image: vk::Image,
-    _mip_memory: vk::DeviceMemory,
+    mip_memory: vk::DeviceMemory,
     readback_image: vk::Image,
-    _readback_memory: vk::DeviceMemory,
+    readback_memory: vk::DeviceMemory,
     readback_ptr: *mut u8,
     readback_layout: vk::SubresourceLayout,
     captured_brightness_slots: Vec<CapturedBrightnessSlot>,
@@ -632,13 +635,15 @@ impl MipPipeline {
         let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None)? };
 
         Ok(Self {
+            device: device.clone(),
+            command_pool: gpu.command_pool,
             extent,
             format,
             levels,
             mip_image,
-            _mip_memory: mip_memory,
+            mip_memory,
             readback_image,
-            _readback_memory: readback_memory,
+            readback_memory,
             readback_ptr,
             readback_layout,
             captured_brightness_slots,
@@ -700,7 +705,7 @@ impl MipPipeline {
         let have = self.preview_slot.as_ref().map(|s| (s.extent.width, s.extent.height));
         if wanted != have {
             if let Some(slot) = self.preview_slot.take() {
-                slot.destroy(gpu);
+                slot.destroy(&gpu.device);
             }
             if let Some(size) = wanted {
                 let level = source_level(source, self.levels, size);
@@ -1109,6 +1114,36 @@ impl MipPipeline {
         }
 
         Ok(())
+    }
+}
+
+/// A pipeline is replaced whenever the stream renegotiates its format, and
+/// dropped with each capture session, so it gives back what it made.
+impl Drop for MipPipeline {
+    fn drop(&mut self) {
+        let device = &self.device;
+        if self.unfinished.is_some() {
+            let fence = std::slice::from_ref(&self.fence);
+            // Leaking beats destroying what a hung GPU may still be using.
+            if unsafe { device.wait_for_fences(fence, true, 1_000_000_000) }.is_err() {
+                return;
+            }
+        }
+        for slot in self.captured_brightness_slots.drain(..).chain(self.preview_slot.take()) {
+            slot.destroy(device);
+        }
+        unsafe {
+            if let Some((image, memory)) = self.unfinished.take() {
+                device.destroy_image(image, None);
+                device.free_memory(memory, None);
+            }
+            device.destroy_fence(self.fence, None);
+            device.free_command_buffers(self.command_pool, std::slice::from_ref(&self.command_buffer));
+            device.destroy_image(self.readback_image, None);
+            device.free_memory(self.readback_memory, None);
+            device.destroy_image(self.mip_image, None);
+            device.free_memory(self.mip_memory, None);
+        }
     }
 }
 
