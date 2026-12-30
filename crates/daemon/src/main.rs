@@ -168,11 +168,14 @@ fn main() -> Result<()> {
     let mut status = power.status()?;
     let mut last_on_battery = None;
     let mut next_check = Instant::now();
-    // The webcam: held open on AC, so a reading is never more than a frame old,
-    // and opened now and then on battery.
+    // The webcam: held open on AC, so a reading is never more than a frame old.
+    // On battery it is opened now and then, unless set to stay connected.
     let mut drain = None;
     let mut next_sample = Instant::now();
     let mut sampling: Option<JoinHandle<()>> = None;
+    let mut interval = webcam::UNWATCHED_INTERVAL;
+    let mut held = true;
+    let mut paused = false;
     // Where the brightness is headed, from wherever it is when dimming starts.
     let mut glide: Option<Glide> = None;
     let mut stepped = Instant::now();
@@ -183,6 +186,8 @@ fn main() -> Result<()> {
     loop {
         let cfg = config.lock().unwrap().clone();
         if !cfg.enabled {
+            capture.set_paused(false);
+            paused = false;
             (drain, glide, sent) = (None, None, None);
             next_check = Instant::now();
             wake.wait(Duration::from_millis(cfg.ac_interval_ms));
@@ -199,46 +204,61 @@ fn main() -> Result<()> {
                     on_battery: status.on_battery,
                     percent: status.percentage,
                 });
-                drain = None;
-                // Long enough for a held-open camera to be let go.
-                next_sample = Instant::now() + Duration::from_millis(500);
+                next_sample = Instant::now();
             }
         }
 
-        if status.on_battery && status.percentage <= cfg.low_battery_sleep_pct {
-            log::info(EventData::BatterySleep {
-                percent: status.percentage,
-                sleep_below: cfg.low_battery_sleep_pct,
-                resume_at: cfg.resume_pct,
-            });
-            // Nothing is sampled while asleep; write out what's buffered.
-            log::flush();
-            loop {
-                std::thread::sleep(Duration::from_secs(30));
-                let s = power.status()?;
-                if !s.on_battery || s.percentage >= cfg.resume_pct {
-                    log::info(EventData::BatteryResume {
-                        percent: s.percentage,
-                        on_battery: s.on_battery,
-                    });
-                    break;
-                }
+        let pause = status.on_battery
+            && cfg.low_battery_sleep_pct > 0.0
+            && status.percentage <= cfg.low_battery_sleep_pct;
+        if pause != paused {
+            paused = pause;
+            capture.set_paused(pause);
+            if pause {
+                log::info(EventData::BatterySleep {
+                    percent: status.percentage,
+                    sleep_below: cfg.low_battery_sleep_pct,
+                });
+                // Nothing is sampled while paused; write out what's buffered.
+                log::flush();
+            } else {
+                log::info(EventData::BatteryResume {
+                    percent: status.percentage,
+                    on_battery: status.on_battery,
+                });
             }
-            (glide, sent) = (None, None);
-            next_check = Instant::now();
+        }
+        if paused {
+            (drain, glide, sent) = (None, None, None);
+            // A settings change ends this early.
+            wake.wait(Duration::from_millis(cfg.ac_interval_ms));
             continue;
         }
 
-        if status.on_battery {
-            let interval = if status.percentage <= cfg.battery_low_pct {
-                cfg.battery_interval_low_ms
-            } else {
-                cfg.battery_interval_normal_ms
-            };
+        let low = status.percentage <= cfg.battery_low_pct;
+        let wanted = match (status.on_battery, low) {
+            (false, _) => webcam::UNWATCHED_INTERVAL,
+            (true, false) => Duration::from_millis(cfg.battery_interval_normal_ms),
+            (true, true) => Duration::from_millis(cfg.battery_interval_low_ms),
+        };
+        if wanted != interval {
+            interval = wanted;
+            next_sample = next_sample.min(Instant::now() + interval);
+            ambient.set_interval(interval);
+        }
+        let hold = !status.on_battery || cfg.webcam_keep_connected;
+        let newly_held = hold && !held;
+        held = hold;
+
+        if !hold {
+            if drain.take().is_some() {
+                // Long enough for the camera to be let go.
+                next_sample = Instant::now() + Duration::from_millis(500);
+            }
             // Off this thread: opening the camera takes long enough to hold up
             // the answer to a change on screen.
             if Instant::now() >= next_sample && sampling.as_ref().is_none_or(|t| t.is_finished()) {
-                next_sample = Instant::now() + Duration::from_millis(interval);
+                next_sample = Instant::now() + interval;
                 let feed = Arc::clone(&ambient);
                 sampling = Some(std::thread::spawn(move || {
                     if let Err(e) = webcam::sample_luma_fresh(&feed) {
@@ -246,7 +266,10 @@ fn main() -> Result<()> {
                     }
                 }));
             }
-        } else if drain.is_none() && checking {
+        } else if drain.is_none()
+            && (checking || newly_held)
+            && sampling.as_ref().is_none_or(|t| t.is_finished())
+        {
             match webcam::WebcamDrain::start(Arc::clone(&ambient)) {
                 Ok(d) => drain = Some(d),
                 Err(e) => log::error("webcam", format!("failed to open persistently: {e:#}")),

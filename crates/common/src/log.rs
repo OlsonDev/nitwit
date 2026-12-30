@@ -108,7 +108,7 @@ pub enum EventData {
     /// Switched between AC and battery.
     PowerSource { on_battery: bool, percent: f64 },
     /// Battery fell to the sleep threshold; dimming is paused.
-    BatterySleep { percent: f64, sleep_below: f64, resume_at: f64 },
+    BatterySleep { percent: f64, sleep_below: f64 },
     BatteryResume { percent: f64, on_battery: bool },
     SystemResumed,
     CaptureReady { node_id: u32 },
@@ -168,14 +168,14 @@ impl EventData {
                     format!("Running on AC power ({percent:.0}%)")
                 }
             }
-            BatterySleep { percent, sleep_below, resume_at } => format!(
-                "Battery at {percent:.0}% (below {sleep_below:.0}%): dimming paused until {resume_at:.0}% or AC"
+            BatterySleep { percent, sleep_below } => format!(
+                "Battery at {percent:.0}% (paused below {sleep_below:.0}%): paused until on AC power"
             ),
             BatteryResume { percent, on_battery } => {
                 if *on_battery {
-                    format!("Dimming resumed at {percent:.0}% battery")
+                    format!("Resumed at {percent:.0}% battery")
                 } else {
-                    format!("Dimming resumed on AC power ({percent:.0}%)")
+                    format!("Resumed on AC power ({percent:.0}%)")
                 }
             }
             SystemResumed => "System resumed from suspend".into(),
@@ -224,11 +224,11 @@ pub fn setting_label(key: &str) -> &str {
         "curve_y2" => "Dark handle Y",
         "brighten_ms" => "Brighten over",
         "ac_interval_ms" => "AC check interval",
-        "battery_interval_normal_ms" => "Battery check interval",
-        "battery_interval_low_ms" => "Low-battery check interval",
-        "battery_low_pct" => "Throttle below",
-        "low_battery_sleep_pct" => "Sleep below",
-        "resume_pct" => "Resume at",
+        "webcam_keep_connected" => "Keep camera connected",
+        "battery_interval_normal_ms" => "Read webcam every",
+        "battery_interval_low_ms" => "Low battery: read webcam every",
+        "battery_low_pct" => "Low battery starts below",
+        "low_battery_sleep_pct" => "Pause below",
         other => other,
     }
 }
@@ -244,7 +244,7 @@ pub fn format_setting_value(key: &str, raw: &str) -> String {
     };
     match key {
         "min_brightness_frac" | "max_brightness_frac" => format!("{:.0}%", v * 100.0),
-        "battery_low_pct" | "low_battery_sleep_pct" | "resume_pct" => format!("{v:.0}%"),
+        "battery_low_pct" | "low_battery_sleep_pct" => format!("{v:.0}%"),
         "bias" | "curve_x1" | "curve_y1" | "curve_x2" | "curve_y2" => {
             format!("{v:.2}")
         }
@@ -1123,6 +1123,6 @@ mod tests {
         assert_eq!(format_setting_value("bias", "0.8999999761581421"), "0.90");
         assert_eq!(format_setting_value("ac_interval_ms", "5000"), "5s");
         assert_eq!(format_setting_value("enabled", "false"), "off");
-        assert_eq!(format_setting_value("resume_pct", "30"), "30%");
+        assert_eq!(format_setting_value("battery_low_pct", "30"), "30%");
     }
 }

@@ -52,7 +52,15 @@ pub struct LiveScreenCapture {
     captured_brightness_enabled: Arc<AtomicBool>,
 }
 
+/// How often the stream looks for having been paused or resumed.
+const PAUSE_CHECK: std::time::Duration = std::time::Duration::from_millis(500);
+
 impl LiveScreenCapture {
+    /// Stops the compositor sending frames, or has it start again.
+    pub fn set_paused(&self, paused: bool) {
+        self.thumbs.paused.store(paused, Ordering::Relaxed);
+    }
+
     /// Starts the portal/PipeWire/Vulkan pipeline on a background thread and
     /// waits for the format to be negotiated before returning. The
     /// captured-brightness thumbnail slots exist from the start (they're
@@ -141,6 +149,7 @@ struct SharedThumbs {
     generation: AtomicU64,
     /// Whether the finest one is wanted in color.
     color: AtomicBool,
+    paused: AtomicBool,
 }
 
 /// `DRM_FORMAT_MOD_LINEAR`: rows one after another, no tiling or compression.
@@ -1232,7 +1241,7 @@ fn run_stream(
         *pw::keys::MEDIA_CATEGORY => "Capture",
         *pw::keys::MEDIA_ROLE => "Screen",
     };
-    let stream = pw::stream::StreamBox::new(&core, "nitwit-screen-capture", props)?;
+    let stream = pw::stream::StreamRc::new(core.clone(), "nitwit-screen-capture", props)?;
 
     let _listener = stream
         .add_local_listener_with_user_data(user_data)
@@ -1364,6 +1373,24 @@ fn run_stream(
         pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
         &mut params,
     )?;
+
+    // Pausing has to happen on this thread, so it looks now and then.
+    let pause_check = mainloop.loop_().add_timer({
+        let (stream, thumbs) = (stream.clone(), Arc::clone(thumbs));
+        let active = std::cell::Cell::new(true);
+        move |_| {
+            let wanted = !thumbs.paused.load(Ordering::Relaxed);
+            if active.get() != wanted {
+                match stream.set_active(wanted) {
+                    Ok(()) => active.set(wanted),
+                    Err(e) => log::error("capture", format!("pausing the stream failed: {e}")),
+                }
+            }
+        }
+    });
+    pause_check
+        .update_timer(Some(PAUSE_CHECK), Some(PAUSE_CHECK))
+        .into_result()?;
 
     // Blocks until `mainloop.quit()` is called — by the resume listener in
     // `run_session`, or by the state_changed listener above noticing the

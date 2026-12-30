@@ -116,11 +116,16 @@ pub struct Config {
     /// How long brightening takes, in milliseconds. Dimming is immediate.
     pub brighten_ms: u64,
     pub ac_interval_ms: u64,
+    /// Whether the camera stays connected on battery, rather than being
+    /// opened for each reading.
+    pub webcam_keep_connected: bool,
+    /// How often the webcam is read on battery, and when it runs low.
     pub battery_interval_normal_ms: u64,
     pub battery_interval_low_ms: u64,
+    /// At or below this charge, on battery; 0 for never.
     pub battery_low_pct: f64,
+    /// Everything stops at or below this charge, on battery; 0 for never.
     pub low_battery_sleep_pct: f64,
-    pub resume_pct: f64,
 }
 
 impl Default for Config {
@@ -133,11 +138,11 @@ impl Default for Config {
             curve: Curve::STRAIGHT,
             brighten_ms: 1_000,
             ac_interval_ms: 5_000,
+            webcam_keep_connected: false,
             battery_interval_normal_ms: 20_000,
             battery_interval_low_ms: 45_000,
             battery_low_pct: 50.0,
             low_battery_sleep_pct: 20.0,
-            resume_pct: 30.0,
         }
     }
 }
@@ -159,6 +164,10 @@ impl Config {
             ("brighten_ms", self.brighten_ms.to_string()),
             ("ac_interval_ms", self.ac_interval_ms.to_string()),
             (
+                "webcam_keep_connected",
+                self.webcam_keep_connected.to_string(),
+            ),
+            (
                 "battery_interval_normal_ms",
                 self.battery_interval_normal_ms.to_string(),
             ),
@@ -171,7 +180,6 @@ impl Config {
                 "low_battery_sleep_pct",
                 self.low_battery_sleep_pct.to_string(),
             ),
-            ("resume_pct", self.resume_pct.to_string()),
         ]
     }
 
@@ -242,6 +250,7 @@ impl Config {
             },
             brighten_ms: get_u64("brighten_ms", defaults.brighten_ms),
             ac_interval_ms: get_u64("ac_interval_ms", defaults.ac_interval_ms),
+            webcam_keep_connected: get_bool("webcam_keep_connected", defaults.webcam_keep_connected),
             battery_interval_normal_ms: get_u64(
                 "battery_interval_normal_ms",
                 defaults.battery_interval_normal_ms,
@@ -252,7 +261,6 @@ impl Config {
             ),
             battery_low_pct: get("battery_low_pct", defaults.battery_low_pct),
             low_battery_sleep_pct: get("low_battery_sleep_pct", defaults.low_battery_sleep_pct),
-            resume_pct: get("resume_pct", defaults.resume_pct),
         })
     }
 
@@ -286,6 +294,7 @@ impl Config {
             .set("curve_y2", self.curve.y2.to_string())
             .set("brighten_ms", self.brighten_ms.to_string())
             .set("ac_interval_ms", self.ac_interval_ms.to_string())
+            .set("webcam_keep_connected", self.webcam_keep_connected.to_string())
             .set(
                 "battery_interval_normal_ms",
                 self.battery_interval_normal_ms.to_string(),
@@ -298,8 +307,7 @@ impl Config {
             .set(
                 "low_battery_sleep_pct",
                 self.low_battery_sleep_pct.to_string(),
-            )
-            .set("resume_pct", self.resume_pct.to_string());
+            );
         ini.write_to_file(&path)
             .with_context(|| format!("writing {}", path.display()))
     }

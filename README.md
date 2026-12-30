@@ -189,10 +189,11 @@ sooner, above 1 stays bright longer, and 1 is the curve as drawn. Double-click t
 thumb of the slider beside the graph to go back to 1.
 
 Power state matters throughout. A change on screen is answered at once either
-way; on AC the webcam is held open, while on battery it is only opened every
-20 s, then every 45 s below a configurable charge. Below a low-battery floor,
-sampling stops entirely until charge recovers. The three charge levels are set
-on the Battery tab.
+way; on AC the webcam is held open, while on battery it is read every 20 s, then
+every 45 s below a configurable charge, opening the camera for each reading
+unless it is set to stay connected. Below a lower charge, everything pauses
+(screen capture too) until the laptop is on AC. The intervals and charge levels
+are set on the Battery tab.
 
 ## Under the hood
 
@@ -247,7 +248,8 @@ battery.
 - On AC a background thread keeps one stream drained, so a reading is never
   more than one frame old however rarely it is asked for (an idle V4L2 buffer
   ring fills and stalls, and the next read would be seconds stale). On battery
-  the device is opened per sample and released between them.
+  the device is opened per sample and released between them, unless set to stay
+  connected.
 
 **Shared memory instead of sockets.** The daemon and the app share two
 memory-mapped regions in `$XDG_RUNTIME_DIR` (`memmap2`), with no connection or

@@ -483,12 +483,14 @@ pub struct AmbientFeed {
     captured_brightness_enabled: AtomicBool,
     again: AtomicBool,
     color: AtomicBool,
+    /// Milliseconds between readings of a stream nobody is watching.
+    interval_ms: AtomicU64,
     /// Made on the first frame; with when the reading was last taken.
     decoder: Mutex<Option<(Decompressor, Instant)>>,
 }
 
-/// How often the reading is taken from a stream nobody is watching.
-const UNWATCHED_INTERVAL: Duration = Duration::from_secs(5);
+/// How often the reading is taken from a stream nobody is watching, on AC.
+pub const UNWATCHED_INTERVAL: Duration = Duration::from_secs(5);
 
 impl AmbientFeed {
     pub fn new() -> Self {
@@ -502,6 +504,7 @@ impl AmbientFeed {
             captured_brightness_enabled: AtomicBool::new(false),
             again: AtomicBool::new(false),
             color: AtomicBool::new(false),
+            interval_ms: AtomicU64::new(UNWATCHED_INTERVAL.as_millis() as u64),
             decoder: Mutex::new(None),
         }
     }
@@ -525,6 +528,10 @@ impl AmbientFeed {
 
     fn watched(&self) -> bool {
         self.captured_brightness_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_interval(&self, interval: Duration) {
+        self.interval_ms.store(interval.as_millis() as u64, Ordering::Relaxed);
     }
 
     /// Has the next frame from an open stream read, however recent the last.
@@ -563,7 +570,7 @@ impl AmbientFeed {
     }
 
     /// Whether a drained frame is worth decoding: every one while the display
-    /// is being watched, otherwise one every [`UNWATCHED_INTERVAL`].
+    /// is being watched, otherwise one every so often (see `set_interval`).
     fn wants_frame(&self) -> bool {
         self.watched()
             || self.again.swap(false, Ordering::Relaxed)
@@ -572,7 +579,7 @@ impl AmbientFeed {
                 .lock()
                 .unwrap()
                 .as_ref()
-                .is_none_or(|(_, last)| last.elapsed() >= UNWATCHED_INTERVAL)
+                .is_none_or(|(_, last)| last.elapsed() >= Duration::from_millis(self.interval_ms.load(Ordering::Relaxed)))
     }
 
     /// A frame that doesn't decode leaves the last one's results in place.

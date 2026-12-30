@@ -42,6 +42,8 @@ const BIAS_THUMB_SIZE: Pixels = px(16.0);
 
 /// Space kept around the enlarged thumbnail.
 const PREVIEW_MARGIN: Pixels = px(16.0);
+/// What the two "Read webcam every" sliders step through, in seconds.
+const READ_INTERVALS: [u64; 9] = [1, 2, 5, 10, 20, 30, 45, 60, 120];
 /// One width for the Connect and Disconnect labels.
 const CONNECT_WIDTH: Pixels = px(104.0);
 
@@ -136,7 +138,9 @@ pub struct SettingsView {
     smoothing: Entity<SliderState>,
     battery_throttle: Entity<SliderState>,
     battery_sleep: Entity<SliderState>,
-    battery_resume: Entity<SliderState>,
+    /// Both hold a place in [`READ_INTERVALS`].
+    read_every: Entity<SliderState>,
+    read_every_low: Entity<SliderState>,
 
     /// One focus handle per slider, owned by us — see `focusable_slider`
     /// for why: the component library's own `Slider` creates its own
@@ -149,7 +153,9 @@ pub struct SettingsView {
     smoothing_focus: FocusHandle,
     battery_throttle_focus: FocusHandle,
     battery_sleep_focus: FocusHandle,
-    battery_resume_focus: FocusHandle,
+    read_every_focus: FocusHandle,
+    read_every_low_focus: FocusHandle,
+    keep_connected_focus: FocusHandle,
 
     /// Button implements `InteractiveElement` directly, so (unlike the
     /// sliders) it can just take one of ours as-is.
@@ -283,13 +289,17 @@ impl SettingsView {
                 .step(1.0)
                 .default_value(config.low_battery_sleep_pct as f32)
         });
-        let battery_resume = cx.new(|_| {
-            SliderState::new()
-                .min(0.0)
-                .max(100.0)
-                .step(1.0)
-                .default_value(config.resume_pct as f32)
-        });
+        let interval_slider = |ms: u64, cx: &mut Context<Self>| {
+            cx.new(|_| {
+                SliderState::new()
+                    .min(0.0)
+                    .max((READ_INTERVALS.len() - 1) as f32)
+                    .step(1.0)
+                    .default_value(interval_place(ms))
+            })
+        };
+        let read_every = interval_slider(config.battery_interval_normal_ms, cx);
+        let read_every_low = interval_slider(config.battery_interval_low_ms, cx);
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe(&brightness_range, |this, _state, event, cx| {
@@ -316,23 +326,40 @@ impl SettingsView {
                 cx.notify();
             }
         }));
-        subscriptions.push(cx.subscribe(&battery_throttle, |this, _state, event, cx| {
+        // Pausing can't start above where low battery does: whichever of the
+        // two is let go takes the other along.
+        subscriptions.push(cx.subscribe_in(&battery_throttle, window, |this, _, event, window, cx| {
             if let SliderEvent::Release(v) = event {
                 this.config.battery_low_pct = v.end() as f64;
+                if this.config.low_battery_sleep_pct > this.config.battery_low_pct {
+                    this.config.low_battery_sleep_pct = this.config.battery_low_pct;
+                    this.battery_sleep.update(cx, |s, cx| s.set_value(v.end(), window, cx));
+                }
                 this.save_config();
                 cx.notify();
             }
         }));
-        subscriptions.push(cx.subscribe(&battery_sleep, |this, _state, event, cx| {
+        subscriptions.push(cx.subscribe_in(&battery_sleep, window, |this, _, event, window, cx| {
             if let SliderEvent::Release(v) = event {
                 this.config.low_battery_sleep_pct = v.end() as f64;
+                if this.config.battery_low_pct < this.config.low_battery_sleep_pct {
+                    this.config.battery_low_pct = this.config.low_battery_sleep_pct;
+                    this.battery_throttle.update(cx, |s, cx| s.set_value(v.end(), window, cx));
+                }
                 this.save_config();
                 cx.notify();
             }
         }));
-        subscriptions.push(cx.subscribe(&battery_resume, |this, _state, event, cx| {
+        subscriptions.push(cx.subscribe(&read_every, |this, _state, event, cx| {
             if let SliderEvent::Release(v) = event {
-                this.config.resume_pct = v.end() as f64;
+                this.config.battery_interval_normal_ms = interval_secs(v.end()) * 1000;
+                this.save_config();
+                cx.notify();
+            }
+        }));
+        subscriptions.push(cx.subscribe(&read_every_low, |this, _state, event, cx| {
+            if let SliderEvent::Release(v) = event {
+                this.config.battery_interval_low_ms = interval_secs(v.end()) * 1000;
                 this.save_config();
                 cx.notify();
             }
@@ -421,7 +448,8 @@ impl SettingsView {
             smoothing,
             battery_throttle,
             battery_sleep,
-            battery_resume,
+            read_every,
+            read_every_low,
             // `.tab_stop(true)` on the handles below that are the *only*
             // tab stop for their control: a `FocusHandle` defaults to *not*
             // being one (confirmed in gpui's own source — `tab_stop: false`
@@ -457,7 +485,9 @@ impl SettingsView {
             smoothing_focus: cx.focus_handle(),
             battery_throttle_focus: cx.focus_handle(),
             battery_sleep_focus: cx.focus_handle(),
-            battery_resume_focus: cx.focus_handle(),
+            read_every_focus: cx.focus_handle(),
+            read_every_low_focus: cx.focus_handle(),
+            keep_connected_focus: cx.focus_handle().tab_stop(true),
             color_focus: cx.focus_handle().tab_stop(true),
             connect_focus: cx.focus_handle().tab_stop(true),
             enabled_focus: cx.focus_handle().tab_stop(true),
@@ -595,7 +625,8 @@ impl SettingsView {
             (&self.smoothing, config.brighten_ms as f64 / 1000.0),
             (&self.battery_throttle, config.battery_low_pct),
             (&self.battery_sleep, config.low_battery_sleep_pct),
-            (&self.battery_resume, config.resume_pct),
+            (&self.read_every, f64::from(interval_place(config.battery_interval_normal_ms))),
+            (&self.read_every_low, f64::from(interval_place(config.battery_interval_low_ms))),
         ] {
             slider.update(cx, |slider, cx| slider.set_value(value as f32, window, cx));
         }
@@ -811,22 +842,34 @@ impl SettingsView {
         self.connected && self.battery.is_none() && unchanged >= STALE_AFTER_POLLS
     }
 
+    /// Whether the battery is low enough for the daemon to have stopped.
+    fn paused(&self) -> bool {
+        let below = self.config.low_battery_sleep_pct;
+        below > 0.0 && self.battery.is_some_and(|percent| percent <= below)
+    }
+
+    /// Whether the battery is at or below where "Low battery" starts.
+    fn low_battery(&self) -> bool {
+        let below = self.config.battery_low_pct;
+        below > 0.0 && self.battery.is_some_and(|percent| percent <= below)
+    }
+
     /// While on battery: what the daemon has cut back to.
     fn throttle_note(&self) -> Option<String> {
         let percent = self.battery?;
         let config = &self.config;
-        if percent <= config.low_battery_sleep_pct {
+        if self.paused() {
             return Some(format!(
-                "Paused below {:.0}% battery, until {:.0}%",
-                config.low_battery_sleep_pct, config.resume_pct
+                "Paused below {:.0}% battery, until on AC power",
+                config.low_battery_sleep_pct
             ));
         }
-        let interval = if percent <= config.battery_low_pct {
-            config.battery_interval_low_ms
+        let (when, interval) = if self.low_battery() {
+            (format!("Low battery ({percent:.0}%)"), config.battery_interval_low_ms)
         } else {
-            config.battery_interval_normal_ms
+            ("On battery".into(), config.battery_interval_normal_ms)
         };
-        Some(format!("On battery, the webcam is read every {}s", interval / 1000))
+        Some(format!("{when}, the webcam is read every {}s", interval / 1000))
     }
 
     /// Tracks a row's own `*_unchanged_polls`/`last_*_level0` pair — see
@@ -3349,7 +3392,12 @@ impl SettingsView {
         let running = (self.daemon_running || fresh_data) && !frozen;
         let starting = !running && self.starting_until.is_some();
         let (status_color, status_text) = if throttled {
-            (warn, "Throttled")
+            let text = match () {
+                _ if self.paused() => "Paused",
+                _ if self.low_battery() => "Low battery",
+                _ => "On battery",
+            };
+            (warn, text)
         } else if running {
             (ok, "Running")
         } else if frozen {
@@ -3961,34 +4009,32 @@ impl Render for SettingsView {
                         .gap_4()
                         .p_4()
                         .overflow_y_scroll()
-                        .child(section_heading("Battery behavior"))
-                        .child({
-                            let value = pct_text(self.battery_throttle.read(cx).value().end());
-                            let slider = focusable_slider(
+                        .child(section_heading("Webcam on battery"))
+                        .child(self.keep_connected_switch(cx))
+                        .child(self.interval_row(&self.read_every_focus, &self.read_every, cx))
+                        .child(section_heading("Low battery"))
+                        .child(labeled_row(
+                            "Starts below",
+                            None,
+                            focusable_slider(
                                 &self.battery_throttle_focus,
                                 self.battery_throttle.clone(),
                                 Slider::new(&self.battery_throttle),
-                            );
-                            labeled_row("Throttle below", None, slider, value)
-                        })
-                        .child({
-                            let value = pct_text(self.battery_sleep.read(cx).value().end());
-                            let slider = focusable_slider(
+                            ),
+                            threshold_text(self.battery_throttle.read(cx).value().end()),
+                        ))
+                        .child(self.interval_row(&self.read_every_low_focus, &self.read_every_low, cx))
+                        .child(section_heading("Pause"))
+                        .child(labeled_row(
+                            "Pause below",
+                            None,
+                            focusable_slider(
                                 &self.battery_sleep_focus,
                                 self.battery_sleep.clone(),
                                 Slider::new(&self.battery_sleep),
-                            );
-                            labeled_row("Sleep below", None, slider, value)
-                        })
-                        .child({
-                            let value = pct_text(self.battery_resume.read(cx).value().end());
-                            let slider = focusable_slider(
-                                &self.battery_resume_focus,
-                                self.battery_resume.clone(),
-                                Slider::new(&self.battery_resume),
-                            );
-                            labeled_row("Resume at", None, slider, value)
-                        }),
+                            ),
+                            threshold_text(self.battery_sleep.read(cx).value().end()),
+                        )),
                 )
             })
             .when(self.tab == Tab::History, |content| {
@@ -4002,6 +4048,69 @@ impl Render for SettingsView {
         .children(blank)
         .children(preview)
         .children(hint)
+    }
+}
+
+impl SettingsView {
+    fn keep_connected_switch(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let set = |this: &mut Self, on: bool, cx: &mut Context<Self>| {
+            this.config.webcam_keep_connected = on;
+            this.save_config();
+            cx.notify();
+        };
+        div()
+            .id("keep-connected")
+            .flex()
+            .track_focus(&self.keep_connected_focus)
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    set(this, !this.config.webcam_keep_connected, cx);
+                }
+            }))
+            .tooltip(|window, cx| {
+                Tooltip::new("On: the camera light stays lit. Off: it blinks at each reading")
+                    .build(window, cx)
+            })
+            .child(
+                Switch::new("keep-connected-switch")
+                    .checked(self.config.webcam_keep_connected)
+                    .label("Keep camera connected")
+                    .on_change(cx.listener(move |this, checked, _window, cx| {
+                        set(this, *checked, cx);
+                    })),
+            )
+    }
+
+    fn interval_row(
+        &self,
+        focus: &FocusHandle,
+        state: &Entity<SliderState>,
+        cx: &App,
+    ) -> impl IntoElement {
+        labeled_row(
+            "Read webcam every",
+            None,
+            focusable_slider(focus, state.clone(), Slider::new(state)),
+            format!("{}s", interval_secs(state.read(cx).value().end())),
+        )
+    }
+}
+
+/// The place in [`READ_INTERVALS`] closest to `ms`.
+fn interval_place(ms: u64) -> f32 {
+    let place = (0..READ_INTERVALS.len()).min_by_key(|&i| ms.abs_diff(READ_INTERVALS[i] * 1000));
+    place.unwrap_or(0) as f32
+}
+
+fn interval_secs(place: f32) -> u64 {
+    READ_INTERVALS[(place.round().max(0.0) as usize).min(READ_INTERVALS.len() - 1)]
+}
+
+fn threshold_text(value: f32) -> String {
+    if value.round() <= 0.0 {
+        "Never".into()
+    } else {
+        pct_text(value)
     }
 }
 
