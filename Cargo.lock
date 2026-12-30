@@ -4518,6 +4518,8 @@ dependencies = [
  "image",
  "ksni",
  "nitwit-common",
+ "serde_json",
+ "v4l",
  "x11rb",
  "zbus 4.4.0",
 ]
@@ -4535,6 +4537,7 @@ dependencies = [
  "rust-ini",
  "serde",
  "serde_json",
+ "zbus 4.4.0",
 ]
 
 [[package]]

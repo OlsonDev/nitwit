@@ -8,6 +8,7 @@
 //! `settings_view.rs`.
 
 mod curve_view;
+mod devices_view;
 mod history_view;
 mod logs_view;
 mod modifiers;

@@ -61,6 +61,16 @@ impl LiveScreenCapture {
         self.thumbs.paused.store(paused, Ordering::Relaxed);
     }
 
+    /// The GPU doing the work, frames handled so far, and microseconds each
+    /// has lately taken.
+    pub fn figures(&self) -> (String, u64, f64) {
+        (
+            self.thumbs.gpu_name.lock().unwrap().clone(),
+            self.thumbs.frames.load(Ordering::Relaxed),
+            f64::from_bits(self.thumbs.frame_us.load(Ordering::Relaxed)),
+        )
+    }
+
     /// Starts the portal/PipeWire/Vulkan pipeline on a background thread and
     /// waits for the format to be negotiated before returning. The
     /// captured-brightness thumbnail slots exist from the start (they're
@@ -150,6 +160,10 @@ struct SharedThumbs {
     /// Whether the finest one is wanted in color.
     color: AtomicBool,
     paused: AtomicBool,
+    frames: AtomicU64,
+    /// A running average, as `f64` bits.
+    frame_us: AtomicU64,
+    gpu_name: Mutex<String>,
 }
 
 /// `DRM_FORMAT_MOD_LINEAR`: rows one after another, no tiling or compression.
@@ -261,6 +275,8 @@ struct GpuContext {
     queue: vk::Queue,
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     command_pool: vk::CommandPool,
+    /// The device's own name for itself.
+    name: String,
 }
 
 impl GpuContext {
@@ -275,6 +291,9 @@ impl GpuContext {
         let physical_device = unsafe { find_physical_device(&instance)? };
         let memory_properties =
             unsafe { instance.get_physical_device_memory_properties(physical_device) };
+        let name = unsafe { instance.get_physical_device_properties(physical_device) }
+            .device_name_as_c_str()
+            .map_or_else(|_| "unknown".into(), |name| name.to_string_lossy().into_owned());
 
         let queue_priorities = [1.0f32];
         let queue_create_info = vk::DeviceQueueCreateInfo::default()
@@ -308,6 +327,7 @@ impl GpuContext {
             queue,
             memory_properties,
             command_pool,
+            name,
         })
     }
 
@@ -1087,6 +1107,7 @@ fn run(
     ready_tx: mpsc::Sender<Result<()>>,
 ) -> Result<()> {
     let gpu = GpuContext::new()?;
+    *thumbs.gpu_name.lock().unwrap() = gpu.name.clone();
     pw::init();
 
     let (resume_tx, mut resume_rx) = pw::channel::channel::<()>();
@@ -1334,11 +1355,18 @@ fn run_stream(
                     // Vulkan took ownership of the fd on a successful import.
                     std::mem::forget(fd);
                     let before = user_data.luma.load(Ordering::Relaxed);
+                    let started = std::time::Instant::now();
                     if let Err(e) =
                         pipeline.submit(user_data.gpu, src_image, src_memory, &user_data.luma)
                     {
                         log::error("capture", format!("submitting the GPU mip chain failed: {e:#}"));
                     }
+                    let thumbs = &user_data.thumbs;
+                    let us = started.elapsed().as_secs_f64() * 1e6;
+                    let average = f64::from_bits(thumbs.frame_us.load(Ordering::Relaxed));
+                    let average = if average == 0.0 { us } else { average * 0.95 + us * 0.05 };
+                    thumbs.frame_us.store(average.to_bits(), Ordering::Relaxed);
+                    thumbs.frames.fetch_add(1, Ordering::Relaxed);
                     if user_data.luma.load(Ordering::Relaxed) != before {
                         user_data.thumbs.changed.raise();
                     }

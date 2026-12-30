@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use ini::Ini;
 
+pub mod stats;
 pub mod captured_brightness_shm;
 pub mod live_samples;
 pub mod log;

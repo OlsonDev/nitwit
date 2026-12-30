@@ -22,7 +22,10 @@ const IDLE_INTERVAL: Duration = Duration::from_millis(150);
 /// Spawns the publisher thread. Non-fatal to the daemon's core job if the
 /// shared-memory file can't be opened — this is optional tooling, not a
 /// reason to refuse to start.
-pub fn spawn(capture: Arc<LiveScreenCapture>, ambient: Arc<AmbientFeed>) {
+pub fn spawn(
+    capture: Arc<LiveScreenCapture>,
+    ambient: Arc<AmbientFeed>,
+) {
     std::thread::Builder::new()
         .name("nitwit-captured-brightness-publish".into())
         .spawn(move || {

@@ -1,7 +1,7 @@
 //! The settings window content — gpui-kit port of the old egui sliders.
 //!
-//! A Brightness/Battery/History/Logs tab bar; the History tab lives in `history_view` and
-//! the Logs tab in `logs_view`.
+//! A Brightness/Battery/History/Logs/Devices tab bar; the History tab lives in
+//! `history_view`, the Logs tab in `logs_view` and Devices in `devices_view`.
 //!
 //! The theme picker opens in a sheet from a button beside the Enabled switch.
 //!
@@ -206,6 +206,7 @@ pub struct SettingsView {
     /// The Logs tab's data and filters.
     pub(crate) logs: crate::logs_view::LogsState,
     pub(crate) history: crate::history_view::HistoryState,
+    pub(crate) devices: crate::devices_view::DevicesState,
     /// The History tab's time-span picker.
     pub(crate) span_select: Entity<SelectState<Vec<&'static str>>>,
     /// Which status-bar number the pointer is on, for the zone tooltips.
@@ -503,6 +504,7 @@ impl SettingsView {
             tab: Tab::Brightness,
             logs: crate::logs_view::LogsState::new(),
             history: crate::history_view::HistoryState::new(),
+            devices: Default::default(),
             span_select,
             bar_hover: Rc::new(Cell::new(None)),
             daemon_running: daemon_is_running(),
@@ -553,6 +555,8 @@ impl SettingsView {
         Self::spawn_poll(cx);
         Self::spawn_frame_poll(cx);
         view._config_watcher = Self::follow_config(window, cx);
+        // Ready before the tab is first opened.
+        view.refresh_devices(true, cx);
         view
     }
 
@@ -945,6 +949,9 @@ impl SettingsView {
                         }
                         if view.tab == Tab::Brightness {
                             changed |= view.poll_ring();
+                        }
+                        if view.tab == Tab::Devices && view.poll_ticks % DAEMON_CHECK_EVERY == 0 {
+                            view.refresh_devices(false, cx);
                         }
                         if view.tab == Tab::Logs && view.poll_ticks % LOG_REFRESH_EVERY == 0 {
                             changed |= view.logs.refresh();
@@ -2451,6 +2458,7 @@ enum Tab {
     Battery,
     History,
     Logs,
+    Devices,
 }
 
 /// How many `POLL_INTERVAL`s between "is the daemon process alive" scans of
@@ -3182,6 +3190,9 @@ impl SettingsView {
                     if tab == Tab::History {
                         this.open_history_tab();
                     }
+                    if tab == Tab::Devices {
+                        this.open_devices_tab(cx);
+                    }
                     cx.notify();
                 }))
                 .child(label)
@@ -3200,6 +3211,7 @@ impl SettingsView {
             .child(tab_button("tab-battery", "Battery", Tab::Battery, cx))
             .child(tab_button("tab-history", "History", Tab::History, cx))
             .child(tab_button("tab-logs", "Logs", Tab::Logs, cx))
+            .child(tab_button("tab-devices", "Devices", Tab::Devices, cx))
             .child(
                 div()
                     .ml_auto()
@@ -4042,6 +4054,9 @@ impl Render for SettingsView {
             })
             .when(self.tab == Tab::Logs, |content| {
                 content.child(self.logs_tab(cx))
+            })
+            .when(self.tab == Tab::Devices, |content| {
+                content.child(self.devices_tab(cx))
             }),
         )
         .child(self.status_bar(cx))

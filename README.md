@@ -42,6 +42,16 @@ tab is a feed of the events, newest first, with filter chips for Settings, App
 state and Verbose and an "Errors only" switch. The readings are on the History
 tab.
 
+### Devices
+
+The Devices tab lists the screen, the webcam (its exposure settings, and a table
+of the modes it offers with the one in use), what the daemon is costing (GPU,
+frames per second, time per frame, CPU) and the battery (draw, time left,
+health). The window reads the hardware itself and asks the daemon for the rest
+over D-Bus (`dev.nitwit.Daemon`). Measure times
+how long the panel takes to follow a change of brightness, and Copy all puts the
+whole tab on the clipboard.
+
 <p align="center">
   <img src="assets/screenshots/logs-feed.png" alt="The Logs tab with every chip on: brightness changes with their webcam and screen readings, a bias change, power and capture events, and errors from Power and Webcam in red" width="600" />
 </p>

@@ -2,11 +2,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use nitwit_common::log::{self, EventData};
 use nitwit_common::{emission, room_luma, target_fraction, Config, Glide};
 use nitwit_daemon::capture::LiveScreenCapture;
 use nitwit_daemon::power::{Power, PowerDevil};
+use nitwit_daemon::service::{self, Measurement};
 use nitwit_daemon::{webcam, Signal};
 
 /// Flushes the log and exits cleanly on SIGTERM/SIGINT, so a restart from the
@@ -138,6 +139,40 @@ impl Recorder {
     }
 }
 
+/// Times the panel following one change of brightness, and puts it back.
+fn measure(power_devil: &PowerDevil, max: i32) -> Result<(u64, u64)> {
+    /// Unmoved for this long, the panel is taken to have arrived.
+    const STILL: Duration = Duration::from_millis(100);
+    const LIMIT: Duration = Duration::from_secs(1);
+
+    // The first by name, which is the integrated GPU's: reading a discrete
+    // one's wakes it.
+    let mut panels: Vec<_> = std::fs::read_dir("/sys/class/backlight")?.flatten().collect();
+    panels.sort_by_key(|p| p.file_name());
+    let actual = panels.first().context("no backlight")?.path().join("actual_brightness");
+    let read = || std::fs::read_to_string(&actual);
+
+    let before = power_devil.brightness()?;
+    let step = max * 3 / 20;
+    let away = if before > max / 2 { before - step } else { before + step };
+    let mut last = read()?;
+    let asked = Instant::now();
+    power_devil.set_brightness(away)?;
+    let mut moved: Option<(Duration, Duration)> = None;
+    while asked.elapsed() < LIMIT && moved.is_none_or(|(_, at)| asked.elapsed() - at < STILL) {
+        std::thread::sleep(Duration::from_millis(1));
+        let now = read()?;
+        if now != last {
+            let at = asked.elapsed();
+            moved = Some((moved.map_or(at, |(first, _)| first), at));
+            last = now;
+        }
+    }
+    power_devil.set_brightness(before)?;
+    let (start, finish) = moved.context("the panel didn't move")?;
+    Ok((start.as_millis() as u64, finish.as_millis() as u64))
+}
+
 fn main() -> Result<()> {
     exit_cleanly_on_signals();
     if let Err(e) = log::init() {
@@ -149,6 +184,10 @@ fn main() -> Result<()> {
     let capture = Arc::new(LiveScreenCapture::start(Arc::clone(&wake))?);
     let ambient = Arc::new(webcam::AmbientFeed::new());
     nitwit_daemon::captured_brightness_publish::spawn(Arc::clone(&capture), Arc::clone(&ambient));
+    let measurement = Arc::new(Measurement::new(Arc::clone(&wake)));
+    // Held for as long as the daemon runs.
+    let _service = service::serve(Arc::clone(&capture), Arc::clone(&ambient), Arc::clone(&measurement))
+        .map_err(|e| log::error("app link", format!("D-Bus service unavailable: {e:#}")));
     let max_brightness = power_devil.max_brightness()?;
 
     let config = Arc::new(Mutex::new(Config::load()?));
@@ -185,6 +224,13 @@ fn main() -> Result<()> {
 
     loop {
         let cfg = config.lock().unwrap().clone();
+        if measurement.take_request() {
+            match measure(&power_devil, max_brightness) {
+                Ok(result) => *measurement.result.lock().unwrap() = result,
+                Err(e) => log::error("power", format!("measuring failed: {e:#}")),
+            }
+            sent = None;
+        }
         if !cfg.enabled {
             capture.set_paused(false);
             paused = false;

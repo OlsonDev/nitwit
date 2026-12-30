@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use nitwit_common::stats::CameraMode;
 use nitwit_common::{fit_size, mip_size, tile_levels, Thumb};
 use turbojpeg::{Decompressor, Image, PixelFormat, ScalingFactor};
 use v4l::buffer::Type;
@@ -25,6 +26,8 @@ use crate::Captured;
 pub struct Mode {
     size: (u32, u32),
     mjpeg: bool,
+    /// Frames per second the camera delivers, 0 if it doesn't say.
+    fps: u32,
 }
 
 /// Sets the camera up for who is looking. While the display is watched, its
@@ -48,7 +51,11 @@ fn configure(dev: &Device, watched: bool) -> Result<Mode> {
     fmt.width = width;
     fmt.height = height;
     let set = dev.set_format(&fmt).context("setting webcam format")?;
-    Ok(Mode { size: (set.width, set.height), mjpeg: set.fourcc == FourCC::new(b"MJPG") })
+    // The interval is how long a frame takes, in seconds.
+    let fps = dev.params().ok().map_or(0, |p| {
+        (p.interval.denominator + p.interval.numerator / 2) / p.interval.numerator.max(1)
+    });
+    Ok(Mode { size: (set.width, set.height), mjpeg: set.fourcc == FourCC::new(b"MJPG"), fps })
 }
 
 /// Mean luma (0-255) of one YUYV frame: every even byte is a Y sample.
@@ -485,6 +492,11 @@ pub struct AmbientFeed {
     color: AtomicBool,
     /// Milliseconds between readings of a stream nobody is watching.
     interval_ms: AtomicU64,
+    reads: AtomicU64,
+    /// A running average of the time one takes, as `f64` bits.
+    read_us: AtomicU64,
+    streaming: AtomicBool,
+    mode: Mutex<Option<Mode>>,
     /// Made on the first frame; with when the reading was last taken.
     decoder: Mutex<Option<(Decompressor, Instant)>>,
 }
@@ -505,6 +517,10 @@ impl AmbientFeed {
             again: AtomicBool::new(false),
             color: AtomicBool::new(false),
             interval_ms: AtomicU64::new(UNWATCHED_INTERVAL.as_millis() as u64),
+            reads: AtomicU64::new(0),
+            read_us: AtomicU64::new(0),
+            streaming: AtomicBool::new(false),
+            mode: Mutex::new(None),
             decoder: Mutex::new(None),
         }
     }
@@ -532,6 +548,23 @@ impl AmbientFeed {
 
     pub fn set_interval(&self, interval: Duration) {
         self.interval_ms.store(interval.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// Readings so far, microseconds each has lately taken, whether the camera
+    /// is streaming, and the mode it is or was last in.
+    pub fn figures(&self) -> (u64, f64, bool, CameraMode) {
+        let mode = self.mode.lock().unwrap().map_or_else(CameraMode::default, |mode| CameraMode {
+            format: if mode.mjpeg { "MJPG" } else { "YUYV" }.into(),
+            width: mode.size.0,
+            height: mode.size.1,
+            fps: mode.fps,
+        });
+        (
+            self.reads.load(Ordering::Relaxed),
+            f64::from_bits(self.read_us.load(Ordering::Relaxed)),
+            self.streaming.load(Ordering::Relaxed),
+            mode,
+        )
     }
 
     /// Has the next frame from an open stream read, however recent the last.
@@ -584,6 +617,17 @@ impl AmbientFeed {
 
     /// A frame that doesn't decode leaves the last one's results in place.
     fn publish(&self, buf: &[u8], mode: Mode) {
+        *self.mode.lock().unwrap() = Some(mode);
+        let started = Instant::now();
+        self.process(buf, mode);
+        let us = started.elapsed().as_secs_f64() * 1e6;
+        let average = f64::from_bits(self.read_us.load(Ordering::Relaxed));
+        let average = if average == 0.0 { us } else { average * 0.9 + us * 0.1 };
+        self.read_us.store(average.to_bits(), Ordering::Relaxed);
+        self.reads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn process(&self, buf: &[u8], mode: Mode) {
         let mut slot = self.decoder.lock().unwrap();
         if slot.is_none() {
             let made = Decompressor::new().and_then(|mut d| {
@@ -648,6 +692,7 @@ impl WebcamDrain {
         std::thread::Builder::new()
             .name("nitwit-webcam-drain".into())
             .spawn(move || {
+                ambient.streaming.store(true, Ordering::Relaxed);
                 while !thread_stop.load(Ordering::Relaxed) {
                     // The camera has to be opened again to change its format.
                     if watched != ambient.watched() {
@@ -685,6 +730,7 @@ impl WebcamDrain {
                     drop(stream);
                     drop(dev);
                 }
+                ambient.streaming.store(false, Ordering::Relaxed);
             })
             .context("spawning webcam drain thread")?;
         Ok(Self { stop })
@@ -725,7 +771,7 @@ mod tests {
         // Columns alternate black and white, with no color in them: skipping
         // pixels would give one or the other, averaging gives the middle.
         let buf: Vec<u8> = [0, 128, 255, 128].repeat(1920 * 1080 / 2);
-        let mode = Mode { size: (1920, 1080), mjpeg: false };
+        let mode = Mode { size: (1920, 1080), mjpeg: false, fps: 30 };
         let mut decoder = Decompressor::new().unwrap();
         let got = captured_from(&mut decoder, &buf, mode, false, Some((1000, 1000))).unwrap().0;
         let size = |t: &Thumb| (t.width, t.height);
@@ -759,7 +805,7 @@ mod tests {
             turbojpeg::Subsamp::Gray,
         )
         .unwrap();
-        let mode = Mode { size: (1920, 1080), mjpeg: true };
+        let mode = Mode { size: (1920, 1080), mjpeg: true, fps: 30 };
         let mut decoder = Decompressor::new().unwrap();
         assert!((mean_luma(&mut decoder, &jpeg, mode).unwrap() - 127.5).abs() < 2.0);
         let (got, luma) =
