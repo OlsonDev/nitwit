@@ -495,6 +495,9 @@ struct MipPipeline {
     captured_brightness_enabled: Arc<AtomicBool>,
     command_buffer: vk::CommandBuffer,
     fence: vk::Fence,
+    /// The source frame of a submission the GPU hasn't been seen to finish,
+    /// which has to outlive it.
+    unfinished: Option<(vk::Image, vk::DeviceMemory)>,
     first_frame: bool,
     /// The hover preview's image, made when first wanted at its size.
     preview_slot: Option<CapturedBrightnessSlot>,
@@ -643,14 +646,46 @@ impl MipPipeline {
             captured_brightness_enabled,
             command_buffer,
             fence,
+            unfinished: None,
             first_frame: true,
             preview_slot: None,
         })
     }
 
+    /// Runs one captured frame through the mip chain and frees it, now or,
+    /// if the GPU is late with it, on a later call. Frames that arrive while
+    /// the GPU is still busy are dropped.
+    fn submit(
+        &mut self,
+        gpu: &GpuContext,
+        src_image: vk::Image,
+        src_memory: vk::DeviceMemory,
+        luma: &AtomicU64,
+    ) -> Result<()> {
+        let free = |(image, memory): (vk::Image, vk::DeviceMemory)| unsafe {
+            gpu.device.free_memory(memory, None);
+            gpu.device.destroy_image(image, None);
+        };
+        if let Some(late) = self.unfinished {
+            let done = unsafe { gpu.device.get_fence_status(self.fence) };
+            if !matches!(done, Ok(true)) {
+                free((src_image, src_memory));
+                done?;
+                return Ok(());
+            }
+            self.unfinished = None;
+            free(late);
+        }
+        let result = self.render(gpu, src_image, src_memory, luma);
+        if self.unfinished.is_none() {
+            free((src_image, src_memory));
+        }
+        result
+    }
+
     /// Records and submits the mip-chain generation + readback for one
     /// captured frame, waits for it to finish, and publishes the result.
-    fn submit(
+    fn render(
         &mut self,
         gpu: &GpuContext,
         src_image: vk::Image,
@@ -989,6 +1024,15 @@ impl MipPipeline {
                 self.fence,
             )?
         };
+        self.unfinished = Some((src_image, src_memory));
+        // The images change layout once the work is queued, however long
+        // it then takes.
+        self.first_frame = false;
+        if captured_brightness_enabled {
+            for slot in self.captured_brightness_slots.iter_mut().chain(&mut self.preview_slot) {
+                slot.used = true;
+            }
+        }
 
         // Waited out here rather than deferred to whenever the next frame
         // happens to show up: KWin's portal stream is damage-gated and can
@@ -1000,6 +1044,7 @@ impl MipPipeline {
         // example) — but TODO: replace with a PipeWire timer source so this
         // thread's event loop never blocks at all, once that's worth doing.
         unsafe { device.wait_for_fences(std::slice::from_ref(&self.fence), true, 200_000_000)? };
+        self.unfinished = None;
 
         let texel = unsafe {
             std::slice::from_raw_parts(
@@ -1061,16 +1106,8 @@ impl MipPipeline {
                 });
                 self.thumbs.generation.fetch_add(1, Ordering::Relaxed);
             }
-            for slot in self.captured_brightness_slots.iter_mut().chain(&mut self.preview_slot) {
-                slot.used = true;
-            }
         }
 
-        unsafe {
-            device.free_memory(src_memory, None);
-            device.destroy_image(src_image, None);
-        }
-        self.first_frame = false;
         Ok(())
     }
 }
