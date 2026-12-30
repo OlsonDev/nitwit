@@ -205,6 +205,9 @@ unless it is set to stay connected. Below a lower charge, everything pauses
 (screen capture too) until the laptop is on AC. The intervals and charge levels
 are set on the Battery tab.
 
+Turning **Enabled** off stops the dimming and lets go of both the camera and the
+screen capture.
+
 ## Under the hood
 
 Everything here is in service of one rule: the daemon should cost close to

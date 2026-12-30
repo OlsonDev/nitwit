@@ -858,8 +858,11 @@ impl SettingsView {
         below > 0.0 && self.battery.is_some_and(|percent| percent <= below)
     }
 
-    /// While on battery: what the daemon has cut back to.
+    /// While disabled or on battery: what the daemon has cut back to.
     fn throttle_note(&self) -> Option<String> {
+        if !self.config.enabled {
+            return Some("Disabled, so neither the webcam nor the screen is read".into());
+        }
         let percent = self.battery?;
         let config = &self.config;
         if self.paused() {
@@ -3393,18 +3396,22 @@ impl SettingsView {
         // Live data from the daemon doubles as proof it's alive: a webcam
         // that's still changing means the daemon is running, even if the
         // `/proc` scan hasn't caught up.
-        let throttled = self.daemon_running && self.battery.is_some();
+        let disabled = !self.config.enabled;
+        let throttled = self.daemon_running && (disabled || self.battery.is_some());
         let fresh_data = self.connected
+            && !disabled
             && self.battery.is_none()
             && !self.webcam_images.is_empty()
             && self.webcam_unchanged_polls < STALE_AFTER_POLLS;
         // Alive per `/proc` but connected with the webcam frozen on one
         // frame: the process exists, it just isn't producing.
-        let frozen = !fresh_data && self.daemon_running && self.stale(Source::Webcam);
+        let frozen =
+            !fresh_data && !disabled && self.daemon_running && self.stale(Source::Webcam);
         let running = (self.daemon_running || fresh_data) && !frozen;
         let starting = !running && self.starting_until.is_some();
         let (status_color, status_text) = if throttled {
             let text = match () {
+                _ if disabled => "Disabled",
                 _ if self.paused() => "Paused",
                 _ if self.low_battery() => "Low battery",
                 _ => "On battery",

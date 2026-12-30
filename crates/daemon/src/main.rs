@@ -215,6 +215,7 @@ fn main() -> Result<()> {
     let mut interval = webcam::UNWATCHED_INTERVAL;
     let mut held = true;
     let mut paused = false;
+    let mut disabled = false;
     // Where the brightness is headed, from wherever it is when dimming starts.
     let mut glide: Option<Glide> = None;
     let mut stepped = Instant::now();
@@ -232,12 +233,22 @@ fn main() -> Result<()> {
             sent = None;
         }
         if !cfg.enabled {
-            capture.set_paused(false);
+            if !disabled {
+                disabled = true;
+                capture.set_paused(true);
+                // Nothing is sampled while disabled; write out what's buffered.
+                log::flush();
+            }
             paused = false;
             (drain, glide, sent) = (None, None, None);
             next_check = Instant::now();
             wake.wait(Duration::from_millis(cfg.ac_interval_ms));
             continue;
+        }
+        if disabled {
+            disabled = false;
+            capture.set_paused(false);
+            next_sample = Instant::now();
         }
 
         let checking = Instant::now() >= next_check;
