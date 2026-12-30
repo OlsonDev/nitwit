@@ -208,14 +208,23 @@ impl Config {
         }
 
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut watcher = notify::recommended_watcher(tx)?;
-        watcher.watch(&path, RecursiveMode::NonRecursive)?;
+        // The folder is watched, not the file: many editors save by putting a
+        // new file in its place, which would end a watch on the old one.
+        let name = path.file_name().map(|n| n.to_owned());
+        let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            // Reading the file is an event too, and must not count.
+            let relevant = event.as_ref().is_ok_and(|e| {
+                !e.kind.is_access() && e.paths.iter().any(|p| p.file_name() == name.as_deref())
+            });
+            if relevant {
+                let _ = tx.send(());
+            }
+        })?;
+        let folder = path.parent().context("the config file has no folder")?;
+        watcher.watch(folder, RecursiveMode::NonRecursive)?;
 
         let handle = std::thread::spawn(move || {
-            while let Ok(event) = rx.recv() {
-                if event.is_err() {
-                    continue;
-                }
+            while rx.recv().is_ok() {
                 // `save` truncates and rewrites the file, so one save is
                 // several events, and the first can arrive while the file is
                 // empty. Let the burst settle, and skip a file that is still
