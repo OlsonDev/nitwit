@@ -29,6 +29,10 @@ impl PowerDevil {
         Ok(self.proxy()?.call("brightnessMax", &())?)
     }
 
+    pub fn brightness(&self) -> Result<i32> {
+        Ok(self.proxy()?.call("brightness", &())?)
+    }
+
     pub fn set_brightness(&self, value: i32) -> Result<()> {
         self.proxy()?
             .call::<_, _, ()>("setBrightnessSilent", &(value,))?;

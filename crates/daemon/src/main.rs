@@ -1,12 +1,13 @@
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use nitwit_common::log::{self, EventData};
-use nitwit_common::{target_fraction, Config};
+use nitwit_common::{emission, room_luma, target_fraction, Config, Glide};
 use nitwit_daemon::capture::LiveScreenCapture;
 use nitwit_daemon::power::{Power, PowerDevil};
-use nitwit_daemon::webcam;
+use nitwit_daemon::{webcam, Signal};
 
 /// Flushes the log and exits cleanly on SIGTERM/SIGINT, so a restart from the
 /// app window (or a logout) doesn't lose the last minute of brightness
@@ -38,6 +39,105 @@ fn exit_cleanly_on_signals() {
     }
 }
 
+/// How often the power source is checked, and the brightness set again in case
+/// something else moved it, is `ac_interval_ms`. Between those, the loop wakes
+/// for a change on screen, and at least this often to look at the webcam.
+const IDLE_TICK: Duration = Duration::from_millis(200);
+/// The step while brightening.
+const GLIDE_TICK: Duration = Duration::from_millis(16);
+
+/// The room's light, worked out as each webcam reading arrives, from what the
+/// screen was putting out at the time. It then holds, however the screen
+/// changes before the next one.
+struct Room {
+    seen: u64,
+    luma: f64,
+    emission: f64,
+    emission_changed: Instant,
+    updated: Instant,
+    discarded: bool,
+}
+
+impl Room {
+    /// A reading this soon after a big change on screen may show the screen as
+    /// it was before: the camera's delay, and the wait to be looked at.
+    const SETTLE: Duration = Duration::from_millis(350);
+    /// Video can keep changing, so a reading is taken after this long anyway.
+    const PATIENCE: Duration = Duration::from_secs(12);
+
+    fn new() -> Self {
+        let long_ago = Instant::now();
+        Self { seen: 0, luma: 128.0, emission: 0.0, emission_changed: long_ago, updated: long_ago, discarded: false }
+    }
+
+    fn update(&mut self, readings: u64, webcam_luma: f64, emission: f64) -> f64 {
+        if (emission - self.emission).abs() > 0.1 {
+            self.emission_changed = Instant::now();
+        }
+        self.emission = emission;
+        if readings != self.seen {
+            let trusted = self.seen == 0
+                || self.settled()
+                || self.updated.elapsed() >= Self::PATIENCE;
+            self.seen = readings;
+            self.discarded = !trusted;
+            if trusted {
+                self.updated = Instant::now();
+                self.luma = room_luma(webcam_luma, emission);
+            }
+        }
+        self.luma
+    }
+
+    fn settled(&self) -> bool {
+        self.emission_changed.elapsed() >= Self::SETTLE
+    }
+
+    /// Whether to take another reading in place of a discarded one; true once.
+    fn wants_another(&mut self) -> bool {
+        let due = self.discarded && self.settled();
+        self.discarded &= !due;
+        due
+    }
+}
+
+/// Logs a reading when it says something the last one didn't.
+#[derive(Default)]
+struct Recorder {
+    last: Option<log::Sample>,
+}
+
+impl Recorder {
+    /// The closest together readings are logged, unless the panel dims.
+    const SPACING_MS: i64 = 100;
+    /// The furthest apart, so that a quiet hour still shows as one.
+    const HEARTBEAT_MS: i64 = 60_000;
+
+    fn due(&self, s: &log::Sample) -> bool {
+        let Some(last) = &self.last else {
+            return true;
+        };
+        let settings = |s: &log::Sample| {
+            (s.max, s.cfg_min_pm, s.cfg_max_pm, s.cfg_bias_pm, s.cfg_curve)
+        };
+        let elapsed = s.t_ms - last.t_ms;
+        // Half a percent of the panel, or three levels of either reading.
+        let moved = s.applied.abs_diff(last.applied) >= (s.max / 200).max(1);
+        let read = s.ambient.abs_diff(last.ambient) >= 3 || s.content.abs_diff(last.content) >= 3;
+        settings(s) != settings(last)
+            || (moved && s.applied < last.applied)
+            || (elapsed >= Self::SPACING_MS && (moved || read))
+            || elapsed >= Self::HEARTBEAT_MS
+    }
+
+    fn offer(&mut self, s: log::Sample) {
+        if self.due(&s) {
+            log::sample(s);
+            self.last = Some(s);
+        }
+    }
+}
+
 fn main() -> Result<()> {
     exit_cleanly_on_signals();
     if let Err(e) = log::init() {
@@ -45,41 +145,64 @@ fn main() -> Result<()> {
     }
     let power_devil = PowerDevil::connect()?;
     let power = Power::connect()?;
-    let capture = Arc::new(LiveScreenCapture::start()?);
+    let wake = Arc::new(Signal::default());
+    let capture = Arc::new(LiveScreenCapture::start(Arc::clone(&wake))?);
     let ambient = Arc::new(webcam::AmbientFeed::new());
     nitwit_daemon::captured_brightness_publish::spawn(Arc::clone(&capture), Arc::clone(&ambient));
     let max_brightness = power_devil.max_brightness()?;
 
     let config = Arc::new(Mutex::new(Config::load()?));
     let watch_config = Arc::clone(&config);
+    let watch_wake = Arc::clone(&wake);
     let _watcher = Config::watch(move |new_cfg| {
         let mut current = watch_config.lock().unwrap();
         for (key, old, new) in new_cfg.changes_from(&current) {
             log::info(EventData::SettingChanged { key: key.into(), old, new });
         }
         *current = new_cfg;
+        watch_wake.raise();
     })?;
 
     log::info(EventData::DaemonStarted { max_brightness });
-    let mut last_on_battery = None;
 
-    let mut smoothed_frac = 1.0_f64;
+    let mut status = power.status()?;
+    let mut last_on_battery = None;
+    let mut next_check = Instant::now();
+    // The webcam: held open on AC, so a reading is never more than a frame old,
+    // and opened now and then on battery.
+    let mut drain = None;
+    let mut next_sample = Instant::now();
+    let mut sampling: Option<JoinHandle<()>> = None;
+    // Where the brightness is headed, from wherever it is when dimming starts.
+    let mut glide: Option<Glide> = None;
+    let mut stepped = Instant::now();
+    let mut sent = None;
+    let mut recorder = Recorder::default();
+    let mut room = Room::new();
 
     loop {
         let cfg = config.lock().unwrap().clone();
-        let status = power.status()?;
-
         if !cfg.enabled {
-            std::thread::sleep(Duration::from_millis(cfg.ac_interval_ms));
+            (drain, glide, sent) = (None, None, None);
+            next_check = Instant::now();
+            wake.wait(Duration::from_millis(cfg.ac_interval_ms));
             continue;
         }
 
-        if last_on_battery != Some(status.on_battery) {
-            last_on_battery = Some(status.on_battery);
-            log::info(EventData::PowerSource {
-                on_battery: status.on_battery,
-                percent: status.percentage,
-            });
+        let checking = Instant::now() >= next_check;
+        if checking {
+            next_check = Instant::now() + Duration::from_millis(cfg.ac_interval_ms);
+            status = power.status()?;
+            if last_on_battery != Some(status.on_battery) {
+                last_on_battery = Some(status.on_battery);
+                log::info(EventData::PowerSource {
+                    on_battery: status.on_battery,
+                    percent: status.percentage,
+                });
+                drain = None;
+                // Long enough for a held-open camera to be let go.
+                next_sample = Instant::now() + Duration::from_millis(500);
+            }
         }
 
         if status.on_battery && status.percentage <= cfg.low_battery_sleep_pct {
@@ -101,6 +224,8 @@ fn main() -> Result<()> {
                     break;
                 }
             }
+            (glide, sent) = (None, None);
+            next_check = Instant::now();
             continue;
         }
 
@@ -110,92 +235,64 @@ fn main() -> Result<()> {
             } else {
                 cfg.battery_interval_normal_ms
             };
-            loop {
-                let cfg = config.lock().unwrap().clone();
-                if !cfg.enabled {
-                    break;
-                }
-                let s = power.status()?;
-                if !s.on_battery || s.percentage <= cfg.low_battery_sleep_pct {
-                    break;
-                }
-                match webcam::sample_luma_fresh(&ambient) {
-                    Ok(ambient) => run_cycle(
-                        &power_devil,
-                        &capture,
-                        ambient,
-                        max_brightness,
-                        &cfg,
-                        &mut smoothed_frac,
-                    ),
-                    Err(e) => log::error("webcam", format!("sample failed: {e:#}")),
-                }
-                std::thread::sleep(Duration::from_millis(interval));
+            // Off this thread: opening the camera takes long enough to hold up
+            // the answer to a change on screen.
+            if Instant::now() >= next_sample && sampling.as_ref().is_none_or(|t| t.is_finished()) {
+                next_sample = Instant::now() + Duration::from_millis(interval);
+                let feed = Arc::clone(&ambient);
+                sampling = Some(std::thread::spawn(move || {
+                    if let Err(e) = webcam::sample_luma_fresh(&feed) {
+                        log::error("webcam", format!("sample failed: {e:#}"));
+                    }
+                }));
             }
-        } else {
-            // Drains the webcam continuously in the background so whatever
-            // AmbientFeed::luma() returns is always at most one camera
-            // frame-interval old, no matter how rarely this loop asks for
-            // it (see WebcamDrain's docs).
-            let _drain = match webcam::WebcamDrain::start(Arc::clone(&ambient)) {
-                Ok(d) => d,
-                Err(e) => {
-                    log::error("webcam", format!("failed to open persistently: {e:#}"));
-                    std::thread::sleep(Duration::from_millis(cfg.ac_interval_ms));
-                    continue;
-                }
-            };
-            loop {
-                let cfg = config.lock().unwrap().clone();
-                if !cfg.enabled {
-                    break;
-                }
-                let s = power.status()?;
-                if s.on_battery {
-                    break;
-                }
-                run_cycle(
-                    &power_devil,
-                    &capture,
-                    ambient.luma(),
-                    max_brightness,
-                    &cfg,
-                    &mut smoothed_frac,
-                );
-                std::thread::sleep(Duration::from_millis(cfg.ac_interval_ms));
+        } else if drain.is_none() && checking {
+            match webcam::WebcamDrain::start(Arc::clone(&ambient)) {
+                Ok(d) => drain = Some(d),
+                Err(e) => log::error("webcam", format!("failed to open persistently: {e:#}")),
             }
         }
+
+        let content_luma = capture.content_luma();
+        let glide = glide.get_or_insert_with(|| {
+            let now = power_devil.brightness().unwrap_or(max_brightness);
+            Glide::new(f64::from(now) / f64::from(max_brightness.max(1)))
+        });
+        let readings = ambient.readings();
+        let ambient_luma = match readings {
+            0 => ambient.luma(),
+            _ => room.update(readings, ambient.luma(), emission(content_luma, glide.level)),
+        };
+        ambient.set_room(ambient_luma);
+        if room.wants_another() {
+            ambient.read_again();
+        }
+        let target = target_fraction(ambient_luma, content_luma, &cfg);
+        let elapsed = stepped.elapsed().as_secs_f64();
+        stepped = Instant::now();
+        glide.advance(target, elapsed, cfg.brighten_ms as f64 / 1000.0);
+
+        let value = ((glide.level * f64::from(max_brightness)).round() as i32)
+            .clamp(0, max_brightness);
+        if sent != Some(value) || checking {
+            match power_devil.set_brightness(value) {
+                Ok(()) => sent = Some(value),
+                Err(e) => log::error("power", format!("setting brightness failed: {e:#}")),
+            }
+        }
+        recorder.offer(log::Sample {
+            t_ms: log::now_ms(),
+            ambient: ambient_luma.round().clamp(0.0, 255.0) as u8,
+            content: content_luma.round().clamp(0.0, 255.0) as u8,
+            target_pm: (target * 1000.0).round().clamp(0.0, 1000.0) as u16,
+            applied: value as u32,
+            max: max_brightness as u32,
+            cfg_min_pm: (cfg.min_brightness_frac * 1000.0).round().clamp(0.0, 65_535.0) as u16,
+            cfg_max_pm: (cfg.max_brightness_frac * 1000.0).round().clamp(0.0, 65_535.0) as u16,
+            cfg_bias_pm: (cfg.bias * 1000.0).round().clamp(0.0, 65_535.0) as u16,
+            cfg_curve: cfg.curve.percents(),
+        });
+
+        wake.wait(if glide.rising { GLIDE_TICK } else { IDLE_TICK });
     }
 }
-
-fn run_cycle(
-    power_devil: &PowerDevil,
-    capture: &LiveScreenCapture,
-    ambient_luma: f64,
-    max_brightness: i32,
-    cfg: &Config,
-    smoothed_frac: &mut f64,
-) {
-    let content_luma = capture.content_luma();
-    let target = target_fraction(ambient_luma, content_luma, cfg);
-    *smoothed_frac += cfg.ema_alpha * (target - *smoothed_frac);
-    let value = (*smoothed_frac * max_brightness as f64).round() as i32;
-    if let Err(e) = power_devil.set_brightness(value.clamp(0, max_brightness)) {
-        log::error("power", format!("setting brightness failed: {e:#}"));
-        return;
-    }
-    let value = value.clamp(0, max_brightness);
-    log::sample(log::Sample {
-        t_ms: log::now_ms(),
-        ambient: ambient_luma.round().clamp(0.0, 255.0) as u8,
-        content: content_luma.round().clamp(0.0, 255.0) as u8,
-        target_pm: (target * 1000.0).round().clamp(0.0, 1000.0) as u16,
-        applied: value as u32,
-        max: max_brightness as u32,
-        cfg_min_pm: (cfg.min_brightness_frac * 1000.0).round().clamp(0.0, 65_535.0) as u16,
-        cfg_max_pm: (cfg.max_brightness_frac * 1000.0).round().clamp(0.0, 65_535.0) as u16,
-        cfg_bias_pm: (cfg.bias * 1000.0).round().clamp(0.0, 65_535.0) as u16,
-        cfg_curve: cfg.curve.percents(),
-    });
-}
-

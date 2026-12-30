@@ -126,6 +126,8 @@ pub struct SettingsView {
     /// re-prompts for screen-share permission after an unlock).
     webcam_unchanged_polls: u32,
     screen_unchanged_polls: u32,
+    /// The charge, while on battery.
+    battery: Option<f64>,
     last_webcam_level0: Option<Vec<u8>>,
     last_screen_level0: Option<Vec<u8>>,
 
@@ -262,10 +264,10 @@ impl SettingsView {
         });
         let smoothing = cx.new(|_| {
             SliderState::new()
-                .min(0.05)
-                .max(1.0)
-                .step(0.01)
-                .default_value(config.ema_alpha as f32)
+                .min(0.0)
+                .max(5.0)
+                .step(0.1)
+                .default_value(config.brighten_ms as f32 / 1000.0)
         });
         let battery_throttle = cx.new(|_| {
             SliderState::new()
@@ -309,7 +311,7 @@ impl SettingsView {
         }));
         subscriptions.push(cx.subscribe(&smoothing, |this, _state, event, cx| {
             if let SliderEvent::Release(v) = event {
-                this.config.ema_alpha = v.end() as f64;
+                this.config.brighten_ms = (f64::from(v.end()) * 1000.0).round() as u64;
                 this.save_config();
                 cx.notify();
             }
@@ -411,6 +413,7 @@ impl SettingsView {
             color_thumbnails: saved_prefs.color_thumbnails,
             webcam_unchanged_polls: 0,
             screen_unchanged_polls: 0,
+            battery: read_battery(),
             last_webcam_level0: None,
             last_screen_level0: None,
             brightness_range,
@@ -589,7 +592,7 @@ impl SettingsView {
             .update(cx, |slider, cx| slider.set_value(range, window, cx));
         for (slider, value) in [
             (&self.bias, config.bias),
-            (&self.smoothing, config.ema_alpha),
+            (&self.smoothing, config.brighten_ms as f64 / 1000.0),
             (&self.battery_throttle, config.battery_low_pct),
             (&self.battery_sleep, config.low_battery_sleep_pct),
             (&self.battery_resume, config.resume_pct),
@@ -798,6 +801,34 @@ impl SettingsView {
         }
     }
 
+    /// Whether a row has stopped changing when it shouldn't have. On battery
+    /// the webcam is meant to, and a still screen then changes nothing else.
+    fn stale(&self, source: Source) -> bool {
+        let unchanged = match source {
+            Source::Webcam => self.webcam_unchanged_polls,
+            Source::Screen => self.screen_unchanged_polls,
+        };
+        self.connected && self.battery.is_none() && unchanged >= STALE_AFTER_POLLS
+    }
+
+    /// While on battery: what the daemon has cut back to.
+    fn throttle_note(&self) -> Option<String> {
+        let percent = self.battery?;
+        let config = &self.config;
+        if percent <= config.low_battery_sleep_pct {
+            return Some(format!(
+                "Paused below {:.0}% battery, until {:.0}%",
+                config.low_battery_sleep_pct, config.resume_pct
+            ));
+        }
+        let interval = if percent <= config.battery_low_pct {
+            config.battery_interval_low_ms
+        } else {
+            config.battery_interval_normal_ms
+        };
+        Some(format!("On battery, the webcam is read every {}s", interval / 1000))
+    }
+
     /// Tracks a row's own `*_unchanged_polls`/`last_*_level0` pair — see
     /// their doc comment — given this poll's most detailed level, `None` if
     /// this row captured no levels at all this tick.
@@ -865,6 +896,9 @@ impl SettingsView {
                             let running = daemon_is_running();
                             changed |= running != view.daemon_running;
                             view.daemon_running = running;
+                            let battery = read_battery();
+                            changed |= battery != view.battery;
+                            view.battery = battery;
                         }
                         if view.tab == Tab::Brightness {
                             changed |= view.poll_ring();
@@ -1280,6 +1314,8 @@ fn capture_rows(
     placeholder_bg: Hsla,
     count: usize,
     view: &Entity<SettingsView>,
+    // Laid over the webcam row, which it is about.
+    note: Option<Div>,
 ) -> impl IntoElement {
     let over = view.clone();
     let moved = view.clone();
@@ -1301,7 +1337,22 @@ fn capture_rows(
         wrapper.child(stale_row_placeholder(combined_height))
     } else {
         wrapper
-            .child(thumbnail_row(webcam_images, webcam_height, count, webcam_stale, placeholder_bg, Source::Webcam, view, (locked[0], outline)))
+            .child(
+                div()
+                    .relative()
+                    .child(thumbnail_row(webcam_images, webcam_height, count, webcam_stale, placeholder_bg, Source::Webcam, view, (locked[0], outline)))
+                    .children(note.map(|note| {
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(note)
+                    })),
+            )
             .child(thumbnail_row(screen_images, screen_height, count, screen_stale, placeholder_bg, Source::Screen, view, (locked[1], outline)))
     }
 }
@@ -2509,6 +2560,18 @@ fn daemon_is_running() -> bool {
     })
 }
 
+/// The charge percentage if the laptop is running on its battery.
+fn read_battery() -> Option<f64> {
+    std::fs::read_dir("/sys/class/power_supply").ok()?.flatten().find_map(|entry| {
+        let read = |name: &str| {
+            std::fs::read_to_string(entry.path().join(name)).map(|s| s.trim().to_string()).ok()
+        };
+        // Not a mouse's or a headset's.
+        let system = read("type")? == "Battery" && read("scope").as_deref() != Some("Device");
+        (system && read("status")? == "Discharging").then(|| read("capacity")?.parse().ok())?
+    })
+}
+
 /// The panel's current brightness as a 0..1 fraction, from the first
 /// `/sys/class/backlight/*` device (alphabetically — `intel_backlight`
 /// sorts ahead of `nvidia_0` on this machine's hybrid-graphics laptop).
@@ -3275,18 +3338,19 @@ impl SettingsView {
         // Live data from the daemon doubles as proof it's alive: a webcam
         // that's still changing means the daemon is running, even if the
         // `/proc` scan hasn't caught up.
+        let throttled = self.daemon_running && self.battery.is_some();
         let fresh_data = self.connected
+            && self.battery.is_none()
             && !self.webcam_images.is_empty()
             && self.webcam_unchanged_polls < STALE_AFTER_POLLS;
         // Alive per `/proc` but connected with the webcam frozen on one
         // frame: the process exists, it just isn't producing.
-        let frozen = !fresh_data
-            && self.daemon_running
-            && self.connected
-            && self.webcam_unchanged_polls >= STALE_AFTER_POLLS;
+        let frozen = !fresh_data && self.daemon_running && self.stale(Source::Webcam);
         let running = (self.daemon_running || fresh_data) && !frozen;
         let starting = !running && self.starting_until.is_some();
-        let (status_color, status_text) = if running {
+        let (status_color, status_text) = if throttled {
+            (warn, "Throttled")
+        } else if running {
             (ok, "Running")
         } else if frozen {
             (warn, "Frozen")
@@ -3321,16 +3385,12 @@ impl SettingsView {
             .child(div().size_2().rounded_full().bg(status_color))
             .child(div().text_xs().child(status_text))
             .tooltip(legend_tooltip(
-                Some(
-                    if running {
-                        "Daemon running"
-                    } else if frozen {
-                        "Daemon running, but its captured data has stopped changing"
-                    } else {
-                        "Daemon not running — settings won't take effect"
-                    }
-                    .into(),
-                ),
+                Some(match self.throttle_note().filter(|_| throttled) {
+                    Some(note) => note.into(),
+                    None if running => "Daemon running".into(),
+                    None if frozen => "Daemon running, but its captured data has stopped changing".into(),
+                    None => "Daemon not running — settings won't take effect".into(),
+                }),
                 vec![LegendRow(
                     Lead::Icon(if running || frozen { IconName::RotateCw } else { IconName::Play }, muted),
                     if running || frozen {
@@ -3551,13 +3611,7 @@ impl Render for SettingsView {
             self.set_over_thumbnails(false, cx);
         }
         // Nor when a stale row takes a thumbnail's place.
-        let gone = self.hovered_thumbnail.is_some_and(|(source, _)| {
-            let unchanged = match source {
-                Source::Webcam => self.webcam_unchanged_polls,
-                Source::Screen => self.screen_unchanged_polls,
-            };
-            unchanged >= STALE_AFTER_POLLS
-        });
+        let gone = self.hovered_thumbnail.is_some_and(|(source, _)| self.stale(source));
         if gone {
             self.hovered_thumbnail = None;
             self.refresh_preview(cx);
@@ -3688,13 +3742,13 @@ impl Render for SettingsView {
             .p_4()
             .overflow_y_scroll()
             .child({
-                let value = decimal_text(self.smoothing.read(cx).value().end());
+                let value = format!("{:.1}s", self.smoothing.read(cx).value().end());
                 let slider = focusable_slider(
                     &self.smoothing_focus,
                     self.smoothing.clone(),
                     Slider::new(&self.smoothing),
                 );
-                labeled_row("Smoothing", None, slider, value)
+                labeled_row("Brighten over", None, slider, value)
             })
             .child({
                 let v = self.brightness_range.read(cx).value();
@@ -3865,9 +3919,9 @@ impl Render for SettingsView {
             )
             .child(capture_rows(
                 &self.webcam_images,
-                self.connected && self.webcam_unchanged_polls >= STALE_AFTER_POLLS,
+                self.stale(Source::Webcam),
                 &self.screen_images,
-                self.connected && self.screen_unchanged_polls >= STALE_AFTER_POLLS,
+                self.stale(Source::Screen),
                 [
                     thumbnail_height(&self.webcam_thumbs, Source::Webcam),
                     thumbnail_height(&self.screen_thumbs, Source::Screen),
@@ -3883,6 +3937,18 @@ impl Render for SettingsView {
                 placeholder_bg,
                 self.thumbnail_count,
                 &cx.entity(),
+                self.throttle_note().filter(|_| self.connected).map(|note| {
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().popover)
+                        .text_color(cx.theme().popover_foreground)
+                        .text_xs()
+                        .child(note)
+                }),
             ))),
             )
             .when(self.tab == Tab::Battery, |content| {

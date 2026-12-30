@@ -41,6 +41,62 @@ impl Curve {
     }
 }
 
+/// How many levels higher the webcam reads by a white screen at full brightness
+/// than by a black one: the screen's own light on whoever is in front of it.
+/// Measured from about 2,300 changes on screen in one laptop's logs.
+const SCREEN_GLOW: f64 = 16.0;
+/// What a typical screen puts out, as a fraction of that. Readings are adjusted
+/// relative to it, so that they stay as they were for an ordinary screen.
+const TYPICAL_EMISSION: f64 = 0.15;
+
+/// How much light the screen puts out, from 0 to 1, showing content of this
+/// luma at this fraction of the panel's maximum.
+pub fn emission(content_luma: f64, level: f64) -> f64 {
+    content_luma / 255.0 * level
+}
+
+/// The webcam's reading with the screen's part taken out, leaving the room's.
+pub fn room_luma(webcam_luma: f64, emission: f64) -> f64 {
+    (webcam_luma - SCREEN_GLOW * (emission - TYPICAL_EMISSION)).clamp(0.0, 255.0)
+}
+
+/// A change in target smaller than this fraction of the panel is left alone,
+/// so that sensor noise can't work the brightness up and down.
+const DEADBAND: f64 = 0.01;
+
+/// The brightness on its way to its target: down at once, so a bright screen
+/// never gets to glare, and up gradually.
+#[derive(Debug, Clone, Copy)]
+pub struct Glide {
+    /// A fraction of the panel maximum.
+    pub level: f64,
+    pub rising: bool,
+}
+
+impl Glide {
+    pub fn new(level: f64) -> Self {
+        Self { level, rising: false }
+    }
+
+    /// Moves toward `target`, `elapsed` seconds after the last step, with a
+    /// rise taking about `over` seconds.
+    pub fn advance(&mut self, target: f64, elapsed: f64, over: f64) {
+        if target < self.level - DEADBAND || (self.rising && target <= self.level) {
+            *self = Self::new(target);
+        } else if self.rising {
+            // Eases out, 95% of the way there after `over`.
+            let step = if over > 0.0 { 1.0 - (-3.0 * elapsed / over).exp() } else { 1.0 };
+            self.level += (target - self.level) * step;
+            if target - self.level < 0.002 {
+                *self = Self::new(target);
+            }
+        } else if target > self.level + DEADBAND {
+            // Starts on the next step, so a long wait before it doesn't count.
+            self.rising = true;
+        }
+    }
+}
+
 /// All the user-tunable knobs, plus the fixed timing constants that aren't
 /// meant to be user-facing (yet) but live here so every binary agrees on them.
 #[derive(Debug, Clone, PartialEq)]
@@ -57,8 +113,8 @@ pub struct Config {
     pub bias: f64,
     /// The dimming curve as drawn, from the maximum to the minimum.
     pub curve: Curve,
-    /// Smoothing factor per sample, toward the new target (0..1, higher = snappier).
-    pub ema_alpha: f64,
+    /// How long brightening takes, in milliseconds. Dimming is immediate.
+    pub brighten_ms: u64,
     pub ac_interval_ms: u64,
     pub battery_interval_normal_ms: u64,
     pub battery_interval_low_ms: u64,
@@ -75,7 +131,7 @@ impl Default for Config {
             max_brightness_frac: 1.0,
             bias: 1.0,
             curve: Curve::STRAIGHT,
-            ema_alpha: 0.3,
+            brighten_ms: 1_000,
             ac_interval_ms: 5_000,
             battery_interval_normal_ms: 20_000,
             battery_interval_low_ms: 45_000,
@@ -100,7 +156,7 @@ impl Config {
             ("curve_y1", self.curve.y1.to_string()),
             ("curve_x2", self.curve.x2.to_string()),
             ("curve_y2", self.curve.y2.to_string()),
-            ("ema_alpha", self.ema_alpha.to_string()),
+            ("brighten_ms", self.brighten_ms.to_string()),
             ("ac_interval_ms", self.ac_interval_ms.to_string()),
             (
                 "battery_interval_normal_ms",
@@ -184,7 +240,7 @@ impl Config {
                 x2: get("curve_x2", defaults.curve.x2),
                 y2: get("curve_y2", defaults.curve.y2),
             },
-            ema_alpha: get("ema_alpha", defaults.ema_alpha),
+            brighten_ms: get_u64("brighten_ms", defaults.brighten_ms),
             ac_interval_ms: get_u64("ac_interval_ms", defaults.ac_interval_ms),
             battery_interval_normal_ms: get_u64(
                 "battery_interval_normal_ms",
@@ -228,7 +284,7 @@ impl Config {
             .set("curve_y1", self.curve.y1.to_string())
             .set("curve_x2", self.curve.x2.to_string())
             .set("curve_y2", self.curve.y2.to_string())
-            .set("ema_alpha", self.ema_alpha.to_string())
+            .set("brighten_ms", self.brighten_ms.to_string())
             .set("ac_interval_ms", self.ac_interval_ms.to_string())
             .set(
                 "battery_interval_normal_ms",
@@ -521,5 +577,46 @@ mod tests {
         for curve in curves() {
             assert_eq!(Curve::from_percents(curve.percents()), curve);
         }
+    }
+
+    #[test]
+    fn brightness_drops_at_once_and_rises_gradually() {
+        let mut glide = Glide::new(0.9);
+        glide.advance(0.4, 5.0, 1.0);
+        assert_eq!((glide.level, glide.rising), (0.4, false));
+        // Noise either way is ignored.
+        for target in [0.405, 0.395] {
+            glide.advance(target, 0.1, 1.0);
+            assert_eq!(glide.level, 0.4);
+        }
+        glide.advance(0.9, 5.0, 1.0);
+        assert_eq!((glide.level, glide.rising), (0.4, true));
+        let mut levels = vec![];
+        for _ in 0..200 {
+            glide.advance(0.9, 0.016, 1.0);
+            levels.push(glide.level);
+        }
+        assert!(levels.windows(2).all(|w| w[1] >= w[0]));
+        assert!(levels[30] < 0.85 && levels[62] > 0.86, "{} {}", levels[30], levels[62]);
+        assert_eq!((glide.level, glide.rising), (0.9, false));
+    }
+
+    #[test]
+    fn a_rise_is_cut_short_by_a_drop() {
+        let mut glide = Glide::new(0.3);
+        glide.advance(0.9, 0.0, 1.0);
+        glide.advance(0.9, 0.1, 1.0);
+        glide.advance(0.2, 0.016, 1.0);
+        assert_eq!((glide.level, glide.rising), (0.2, false));
+    }
+
+    #[test]
+    fn the_screens_own_light_is_taken_out_of_the_reading() {
+        // The same room, seen by a black screen and by a white one.
+        let dark = room_luma(90.0, emission(0.0, 1.0));
+        let lit = room_luma(106.0, emission(255.0, 1.0));
+        assert_eq!(dark, lit);
+        // An ordinary screen leaves the reading alone.
+        assert_eq!(room_luma(90.0, TYPICAL_EMISSION), 90.0);
     }
 }

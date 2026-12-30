@@ -5,8 +5,8 @@
 //! A fixed ring of [`SLOTS`] readings plus a running count of how many have
 //! ever been written. The writer fills a slot, then bumps the count; a
 //! reader remembers the count it last saw and copies out everything newer.
-//! If the writer ever laps a reader (it would take over an hour at one
-//! reading per five seconds) the reader drops that batch rather than return
+//! If the writer ever laps a reader (a minute and a half at ten readings a
+//! second) the reader drops that batch rather than return
 //! torn slots; the on-disk files still have it.
 
 use std::fs::OpenOptions;

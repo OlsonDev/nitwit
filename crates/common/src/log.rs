@@ -9,8 +9,8 @@
 //!   file (`events.1.jsonl`). See [`Entry`] / [`EventData`].
 //! - **`brightness-YYYY-MM-DD.bin`** — the per-cycle brightness readings, as a
 //!   compact binary time series (see [`Sample`] and the block format below).
-//!   One reading arrives every few seconds, which as JSON would be roughly
-//!   2 MB a day; here it is tens of KB. Files older than
+//!   Readings can arrive several times a second, which as JSON would be many
+//!   megabytes a day; here each takes a few bytes. Files older than
 //!   [`BRIGHTNESS_KEEP_DAYS`] are deleted when the logger opens.
 //!
 //! # Brightness block format
@@ -41,11 +41,11 @@
 //! each reading's ambient value, so past days show the settings they were
 //! recorded under, not today's.
 //!
-//! Timestamps use delta-of-delta (the sample interval is a constant 5 s on
-//! AC, so nearly every entry is 0); the other columns use plain deltas from
-//! the previous sample (starting at 0).
+//! A reading is taken when something changes, at most every 100 ms except
+//! when the panel dims, and at least once a minute. Timestamps are stored as
+//! delta-of-delta; the other columns as plain deltas from the previous sample
+//! (starting at 0).
 
-use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -91,7 +91,6 @@ pub enum Level {
 /// What the app window's filter chips group entries by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Category {
-    Brightness,
     Settings,
     AppState,
     Verbose,
@@ -223,7 +222,7 @@ pub fn setting_label(key: &str) -> &str {
         "curve_y1" => "Bright handle Y",
         "curve_x2" => "Dark handle X",
         "curve_y2" => "Dark handle Y",
-        "ema_alpha" => "Smoothing",
+        "brighten_ms" => "Brighten over",
         "ac_interval_ms" => "AC check interval",
         "battery_interval_normal_ms" => "Battery check interval",
         "battery_interval_low_ms" => "Low-battery check interval",
@@ -246,10 +245,11 @@ pub fn format_setting_value(key: &str, raw: &str) -> String {
     match key {
         "min_brightness_frac" | "max_brightness_frac" => format!("{:.0}%", v * 100.0),
         "battery_low_pct" | "low_battery_sleep_pct" | "resume_pct" => format!("{v:.0}%"),
-        "bias" | "ema_alpha" | "curve_x1" | "curve_y1" | "curve_x2" | "curve_y2" => {
+        "bias" | "curve_x1" | "curve_y1" | "curve_x2" | "curve_y2" => {
             format!("{v:.2}")
         }
-        "ac_interval_ms" | "battery_interval_normal_ms" | "battery_interval_low_ms" => {
+        "brighten_ms" | "ac_interval_ms" | "battery_interval_normal_ms"
+        | "battery_interval_low_ms" => {
             if v % 1000.0 == 0.0 {
                 format!("{:.0}s", v / 1000.0)
             } else {
@@ -830,42 +830,6 @@ fn parse_lines(text: &str, out: &mut Vec<Entry>) {
     out.extend(text.lines().filter_map(|l| serde_json::from_str(l).ok()));
 }
 
-/// Incrementally reads the `brightness-*.bin` files.
-pub struct BrightnessTail {
-    dir: PathBuf,
-    offsets: HashMap<String, u64>,
-}
-
-impl BrightnessTail {
-    pub fn new(dir: PathBuf) -> Self {
-        Self { dir, offsets: HashMap::new() }
-    }
-
-    /// Returns readings appended since the last poll, oldest first. On the
-    /// first poll, only files from the UTC day of `since_ms` onward are read,
-    /// and older readings are dropped.
-    pub fn poll(&mut self, since_ms: i64) -> Vec<Sample> {
-        let first_file = brightness_file_name(since_ms);
-        let mut names: Vec<String> = fs::read_dir(&self.dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with("brightness-") && n.ends_with(".bin") && *n >= first_file)
-            .collect();
-        names.sort();
-        let mut out = Vec::new();
-        for name in names {
-            let offset = self.offsets.get(&name).copied().unwrap_or(0);
-            let new_offset = read_blocks(&self.dir.join(&name), offset, &mut out);
-            self.offsets.insert(name, new_offset);
-        }
-        out.retain(|s| s.t_ms >= since_ms);
-        out.sort_by_key(|s| s.t_ms);
-        out
-    }
-}
-
 /// Every reading with `start_ms <= t < end_ms`, oldest first, read straight
 /// from the files (not incremental; for browsing past days).
 pub fn read_range(dir: &Path, start_ms: i64, end_ms: i64) -> Vec<Sample> {
@@ -1008,31 +972,26 @@ mod tests {
     }
 
     #[test]
-    fn writer_and_tail_round_trip_across_flushes_and_partial_blocks() {
-        let dir = temp_dir("tail");
+    fn readings_round_trip_across_flushes_and_partial_blocks() {
+        let dir = temp_dir("blocks");
         let mut logger = Logger::open(dir.clone()).unwrap();
         let base = now_ms();
-        let mk = |i: i64| Sample { t_ms: base + i * 5_000, ..sample(i) };
-        for i in 0..6 {
+        // Unevenly spaced, as readings taken on change are.
+        let mk = |i: i64| Sample { t_ms: base + i * i * 137, ..sample(i) };
+        for i in 0..9 {
             logger.sample(mk(i));
+            if i == 5 {
+                logger.flush();
+            }
         }
         logger.flush();
-        let mut tail = BrightnessTail::new(dir.clone());
-        let first = tail.poll(base - 1);
-        assert_eq!(first, (0..6).map(mk).collect::<Vec<_>>());
-        assert!(tail.poll(base - 1).is_empty());
-
-        for i in 6..9 {
-            logger.sample(mk(i));
-        }
-        logger.flush();
-        // A torn trailing block is ignored and picked up once complete.
+        let read = || read_range(&dir, base - 1, base + 60_000);
+        assert_eq!(read(), (0..9).map(mk).collect::<Vec<_>>());
+        // A torn trailing block is ignored.
         let path = dir.join(brightness_file_name(base));
         let full = fs::read(&path).unwrap();
         fs::write(&path, &full[..full.len() - 2]).unwrap();
-        assert!(tail.poll(base - 1).is_empty());
-        fs::write(&path, &full).unwrap();
-        assert_eq!(tail.poll(base - 1), (6..9).map(mk).collect::<Vec<_>>());
+        assert_eq!(read(), (0..6).map(mk).collect::<Vec<_>>());
         let _ = fs::remove_dir_all(dir);
     }
 

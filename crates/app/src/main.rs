@@ -171,6 +171,14 @@ fn main() {
         return;
     };
 
+    // A window that was killed (as a restart does) leaves its requests behind,
+    // and the daemon would go on making thumbnails for it. No window is open
+    // yet.
+    if let Ok(shm) = nitwit_common::captured_brightness_shm::CapturedBrightnessShm::open() {
+        shm.request_thumbnails(0, false);
+        shm.request_previews([false; 2], (0, 0));
+    }
+
     let (show_tx, show_rx) = std::sync::mpsc::channel::<()>();
 
     spawn_show_listener(listener, show_tx.clone());

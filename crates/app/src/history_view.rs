@@ -1,5 +1,6 @@
 //! The History tab: one local day (midnight to midnight) of the daemon's
-//! brightness readings, as a graph with a toggle per line or as a table.
+//! brightness readings, as a graph with a toggle per line. A reading is taken when
+//! something changes, so each holds until the next.
 //!
 //! Past days are read from the daemon's files (`nitwit_common::log::read_range`).
 //! Today also follows the daemon's live ring (`nitwit_common::live_samples`),
@@ -20,7 +21,6 @@ use gpui_kit::component::button::{Toggle, ToggleGroup, ToggleVariants};
 use gpui_kit::component::select::Select;
 use gpui_kit::component::IndexPath;
 use gpui_kit::base::Disableable;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -28,20 +28,13 @@ use gpui_kit::*;
 use nitwit_common::live_samples::LiveRing;
 use nitwit_common::log::{self, Sample};
 
-use crate::logs_view::{ROW_HEIGHT, TIME_WIDTH};
 use crate::settings_view::SettingsView;
 
-const MAX_SAMPLES: usize = 40_000;
+const MAX_SAMPLES: usize = 1_000_000;
 /// A silence longer than this (daemon stopped, laptop asleep) breaks a line
 /// instead of drawing a misleading slope across it.
 const GAP_MS: i64 = 3 * 60_000;
 const AXIS_WIDTH: Pixels = px(40.0);
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum View {
-    Graph,
-    Table,
-}
 
 /// How much time the graph's x axis covers.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -122,7 +115,6 @@ impl Series {
 pub struct HistoryState {
     /// 0 = today, -1 = yesterday, …
     pub day: i32,
-    pub view: View,
     pub(crate) shown: [bool; 5],
     span: Span,
     /// Start of the graph window (`Span::Live` and `Span::Hour`).
@@ -142,22 +134,18 @@ pub struct HistoryState {
     live: bool,
     /// The day's readings, oldest first.
     samples: Rc<Vec<Sample>>,
-    /// Newest first, for the table.
-    table: Rc<Vec<Sample>>,
     day_start: i64,
     day_end: i64,
     ring: Option<LiveRing>,
     /// Where the graph was last painted, in window coordinates, for hover.
     plot: Rc<Cell<Bounds<Pixels>>>,
     hover_ms: Option<i64>,
-    table_scroll: UniformListScrollHandle,
 }
 
 impl HistoryState {
     pub fn new() -> Self {
         Self {
             day: 0,
-            view: View::Graph,
             shown: [true; 5],
             span: Span::Live,
             win_start: 0,
@@ -168,13 +156,11 @@ impl HistoryState {
             blink_right: None,
             live: false,
             samples: Rc::new(Vec::new()),
-            table: Rc::new(Vec::new()),
             day_start: 0,
             day_end: 0,
             ring: None,
             plot: Rc::new(Cell::new(Bounds::default())),
             hover_ms: None,
-            table_scroll: UniformListScrollHandle::new(),
         }
     }
 
@@ -183,8 +169,10 @@ impl HistoryState {
         self.hours.clear();
         let now = log::now_ms();
         if let Some(dir) = log::log_dir() {
-            let all = log::read_range(&dir, now - INDEX_DAYS * 86_400_000, now + 86_400_000);
-            self.add_to_index(&all);
+            for day in 0..=INDEX_DAYS {
+                let from = now - (INDEX_DAYS - day) * 86_400_000;
+                self.add_to_index(&log::read_range(&dir, from, from + 86_400_000));
+            }
         }
     }
 
@@ -210,20 +198,15 @@ impl HistoryState {
         day
     }
 
-    /// The graph's span; the table is always a whole day.
-    fn effective_span(&self) -> Span {
-        if self.view == View::Graph { self.span } else { Span::Day }
-    }
-
     fn window_len(&self) -> i64 {
-        if self.effective_span() == Span::Live { LIVE_MS } else { HOUR_MS }
+        if self.span == Span::Live { LIVE_MS } else { HOUR_MS }
     }
 
     /// (Re)reads what the current window, hour or day covers from disk, then
     /// catches up from the ring.
     pub fn load(&mut self) {
         let now = log::now_ms();
-        let span = self.effective_span();
+        let span = self.span;
         match span {
             Span::Live => {
                 self.win_start = now - LIVE_MS;
@@ -239,8 +222,12 @@ impl HistoryState {
             Span::Day | Span::Fit | Span::FitVisited => (self.day_start, self.day_end),
         };
         self.live = hi > now - LIVE_SLACK_MS;
+        let from = match span {
+            Span::Live | Span::Hour => lo - GAP_MS,
+            Span::Day | Span::Fit | Span::FitVisited => lo,
+        };
         let mut all = log::log_dir()
-            .map(|dir| log::read_range(&dir, lo, hi))
+            .map(|dir| log::read_range(&dir, from, hi))
             .unwrap_or_default();
         if self.live {
             // A fresh reader, so the poll below returns everything still in
@@ -248,7 +235,7 @@ impl HistoryState {
             // consumed those readings, and the files lag by up to a minute.
             self.ring = LiveRing::open().ok();
             if let Some(ring) = &mut self.ring {
-                let last = all.last().map_or(lo - 1, |s| s.t_ms);
+                let last = all.last().map_or(from - 1, |s| s.t_ms);
                 let fresh: Vec<Sample> = ring.poll().into_iter().filter(|s| s.t_ms > last).collect();
                 self.add_to_index(&fresh);
                 all.extend(fresh);
@@ -315,7 +302,6 @@ impl HistoryState {
     }
 
     fn set(&mut self, all: Vec<Sample>) {
-        self.table = Rc::new(all.iter().rev().copied().collect());
         self.samples = Rc::new(all);
     }
 
@@ -326,7 +312,7 @@ impl HistoryState {
             return false;
         }
         let now = log::now_ms();
-        let span = self.effective_span();
+        let span = self.span;
         let sliding = span == Span::Live;
         if sliding {
             self.win_start = now - LIVE_MS;
@@ -347,19 +333,19 @@ impl HistoryState {
             return sliding;
         }
         self.add_to_index(&new);
-        let mut all = (*self.samples).clone();
+        let all = Rc::make_mut(&mut self.samples);
         all.extend(new);
-        if span == Span::FitVisited {
-            self.widen_fit(&all, false);
-        }
         if sliding {
             // Keep a little before the window's edge for the line to start from.
-            let keep = all.partition_point(|s| s.t_ms < self.win_start - 60_000);
+            let keep = all.partition_point(|s| s.t_ms < self.win_start - GAP_MS);
             all.drain(..keep);
         }
         let excess = all.len().saturating_sub(MAX_SAMPLES);
         all.drain(..excess);
-        self.set(all);
+        if span == Span::FitVisited {
+            let all = Rc::clone(&self.samples);
+            self.widen_fit(&all, false);
+        }
         true
     }
 
@@ -388,17 +374,10 @@ impl HistoryState {
         self.load();
     }
 
-    pub(crate) fn set_view(&mut self, view: View) {
-        if view != self.view {
-            self.view = view;
-            self.load();
-        }
-    }
-
     /// The hour that ‹ (-1) or › (+1) would go to: the nearest one with
     /// data, however far away. In the day modes, an hour of that day.
     fn step_target(&self, delta: i32) -> Option<i64> {
-        let (before, after) = if self.effective_span() == Span::Hour {
+        let (before, after) = if self.span == Span::Hour {
             (self.win_start, self.win_start + 1)
         } else {
             (self.day_start, self.day_end)
@@ -418,7 +397,7 @@ impl HistoryState {
     /// The ‹ and › buttons: the previous or next hour (or day) that has data.
     pub(crate) fn step(&mut self, delta: i32) {
         if let Some(k) = self.step_target(delta) {
-            if self.effective_span() == Span::Hour {
+            if self.span == Span::Hour {
                 self.win_start = k;
             } else {
                 self.day = Self::day_of(k);
@@ -429,7 +408,7 @@ impl HistoryState {
 
     /// "Today" / "Now".
     pub(crate) fn go_to_present(&mut self) {
-        if self.effective_span() == Span::Hour {
+        if self.span == Span::Hour {
             self.win_start = log::local_hour_start(log::now_ms());
         } else {
             self.day = 0;
@@ -439,7 +418,7 @@ impl HistoryState {
 
     /// Whether the view is already at the present (so Today/Now do nothing).
     fn at_present(&self) -> bool {
-        match self.effective_span() {
+        match self.span {
             Span::Live => true,
             Span::Hour => self.win_start == log::local_hour_start(log::now_ms()),
             Span::Day | Span::Fit | Span::FitVisited => self.day == 0,
@@ -448,7 +427,7 @@ impl HistoryState {
 
     /// The span the x axis covers.
     fn x_range(&self) -> (i64, i64) {
-        match self.effective_span() {
+        match self.span {
             Span::Live | Span::Hour => (self.win_start, self.win_start + self.window_len()),
             Span::Fit => {
                 if let (Some(first), Some(last)) = (self.samples.first(), self.samples.last()) {
@@ -481,16 +460,70 @@ impl HistoryState {
         self.samples.last().copied()
     }
 
+    /// The reading in force at `t`: the last one taken by then, unless the
+    /// daemon had gone quiet.
     fn nearest(&self, t: i64) -> Option<&Sample> {
-        let i = self.samples.partition_point(|s| s.t_ms < t);
-        let before = i.checked_sub(1).and_then(|j| self.samples.get(j));
-        let after = self.samples.get(i);
-        match (before, after) {
-            (Some(b), Some(a)) => Some(if t - b.t_ms <= a.t_ms - t { b } else { a }),
-            (b, a) => b.or(a),
-        }
-        .filter(|s| (s.t_ms - t).abs() <= GAP_MS)
+        let i = self.samples.partition_point(|s| s.t_ms <= t);
+        i.checked_sub(1)
+            .and_then(|j| self.samples.get(j))
+            .filter(|s| t - s.t_ms <= GAP_MS && t <= log::now_ms())
     }
+}
+
+/// A stroke of a series' line.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Step {
+    Move(f32, f64),
+    Line(f32, f64),
+}
+
+/// The line through `(time, x, value)` readings, each held until the next, and
+/// broken where the daemon was quiet. A pixel column with many readings draws
+/// only its range, so a momentary spike still shows.
+fn steps_of(readings: impl Iterator<Item = (i64, f32, f64)>) -> Vec<Step> {
+    struct Column {
+        x: f32,
+        low: f64,
+        high: f64,
+        last: f64,
+        t: i64,
+    }
+    fn close(out: &mut Vec<Step>, c: &Column) {
+        for v in [c.low, c.high, c.last] {
+            if !matches!(out.last(), Some(&(Step::Line(x, y) | Step::Move(x, y))) if x == c.x && y == v)
+            {
+                out.push(Step::Line(c.x, v));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut column: Option<Column> = None;
+    for (t, x, v) in readings {
+        let x = x.floor();
+        match &mut column {
+            Some(c) if c.x == x && t - c.t <= GAP_MS => {
+                (c.low, c.high, c.last, c.t) = (c.low.min(v), c.high.max(v), v, t);
+                continue;
+            }
+            Some(c) => {
+                close(&mut out, c);
+                if t - c.t <= GAP_MS {
+                    out.push(Step::Line(x, c.last));
+                    if v != c.last {
+                        out.push(Step::Line(x, v));
+                    }
+                } else {
+                    out.push(Step::Move(x, v));
+                }
+            }
+            None => out.push(Step::Move(x, v)),
+        }
+        column = Some(Column { x, low: v, high: v, last: v, t });
+    }
+    if let Some(c) = &column {
+        close(&mut out, c);
+    }
+    out
 }
 
 impl SettingsView {
@@ -503,8 +536,7 @@ impl SettingsView {
 
     pub(crate) fn history_tab(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let h = &self.history;
-        let view = h.view;
-        let span = h.effective_span();
+        let span = h.span;
         let at_present = h.at_present();
         let (can_prev, can_next) = (h.can_step(-1), h.can_step(1));
         let hover_time = h
@@ -573,9 +605,9 @@ impl SettingsView {
                 }
             });
         // Room for every span as a button: the whole nav at its widest (steps,
-        // date and hover time on the left, this group and Graph | Table on the
-        // right). Narrower windows get the Select instead.
-        const WIDE_NAV: f32 = 830.0;
+        // date and hover time on the left, this group on the right). Narrower
+        // windows get the Select instead.
+        const WIDE_NAV: f32 = 700.0;
         let wide = window.viewport_size().width >= px(WIDE_NAV);
         let span_control = if wide {
             let select = self.span_select.clone();
@@ -608,25 +640,6 @@ impl SettingsView {
         } else {
             Select::new(&self.span_select).small().w(px(116.0)).into_any_element()
         };
-        let view_group = ToggleGroup::new("history-view")
-            .segmented()
-            .single()
-            .outline()
-            .small()
-            .child(Toggle::new("view-graph").label("Graph").px_3().checked(view == View::Graph))
-            .child(Toggle::new("view-table").label("Table").px_3().checked(view == View::Table))
-            .on_click(move |states, _, cx| {
-                let target = match states.iter().position(|&on| on) {
-                    Some(0) => View::Graph,
-                    Some(1) => View::Table,
-                    _ => return,
-                };
-                entity.update(cx, |this, cx| {
-                    this.history.set_view(target);
-                    cx.notify();
-                });
-            });
-
         let nav = div()
             .flex_shrink_0()
             .w_full()
@@ -655,10 +668,7 @@ impl SettingsView {
             .child(
                 div()
                     .ml_auto()
-                    .flex()
-                    .gap_1()
-                    .when(view == View::Graph, |d| d.child(span_control))
-                    .child(view_group),
+                    .child(span_control),
             );
 
         let body = if h.samples.is_empty() {
@@ -669,16 +679,13 @@ impl SettingsView {
                 } else if span == Span::Hour {
                     "No readings in this hour."
                 } else if h.day == 0 {
-                    "No readings yet today. The daemon records one every few seconds while it is running."
+                    "No readings yet today. The daemon records them while it is running."
                 } else {
                     "No readings recorded for this day."
                 },
             )
         } else {
-            match view {
-                View::Graph => self.history_graph(cx).into_any_element(),
-                View::Table => self.history_table(cx).into_any_element(),
-            }
+            self.history_graph(cx).into_any_element()
         };
 
         div()
@@ -707,15 +714,16 @@ impl SettingsView {
                 move |bounds, _, _| plot.set(bounds)
             },
             move |bounds, _, window, _| {
-                // Only what falls inside the axis (the hour view keeps more).
+                // What falls inside the axis, and the reading in force as it
+                // opens.
                 let visible = (
-                    samples.partition_point(|s| s.t_ms < start),
+                    samples.partition_point(|s| s.t_ms < start).saturating_sub(1),
                     samples.partition_point(|s| s.t_ms <= end),
                 );
                 let span = (end - start).max(1) as f32;
                 let w = bounds.size.width;
                 let height = bounds.size.height;
-                let x_of = |t: i64| bounds.origin.x + w * ((t - start) as f32 / span);
+                let x_of = |t: i64| bounds.origin.x + w * ((t - start).max(0) as f32 / span);
                 let y_of = |v: f64| bounds.origin.y + height * (1.0 - v.clamp(0.0, 1.0) as f32);
 
                 // Gridlines every 25 % and every 6 hours.
@@ -770,21 +778,23 @@ impl SettingsView {
                         continue;
                     }
                     let mut line = PathBuilder::stroke(px(1.5));
-                    let mut prev: Option<(i64, f32)> = None;
+                    let readings = samples[visible.0..visible.1]
+                        .iter()
+                        .map(|s| (s.t_ms, f32::from(x_of(s.t_ms)), series.value(s)));
+                    // The newest reading still holds.
+                    let held = samples[visible.0..visible.1]
+                        .last()
+                        .filter(|s| visible.1 == samples.len() && now - s.t_ms <= GAP_MS)
+                        .map(|s| (now, f32::from(x_of(now)), series.value(s)));
                     let mut any = false;
-                    for s in &samples[visible.0..visible.1] {
-                        let x = f32::from(x_of(s.t_ms));
-                        // One point per pixel column is plenty.
-                        if prev.is_some_and(|(_, px_)| (x - px_).abs() < 1.0) {
-                            continue;
+                    for step in steps_of(readings.chain(held)) {
+                        match step {
+                            Step::Move(x, v) => line.move_to(point(px(x), y_of(v))),
+                            Step::Line(x, v) => {
+                                line.line_to(point(px(x), y_of(v)));
+                                any = true;
+                            }
                         }
-                        let p = point(px(x), y_of(series.value(s)));
-                        match prev {
-                            Some((pt, _)) if s.t_ms - pt <= GAP_MS => line.line_to(p),
-                            _ => line.move_to(p),
-                        }
-                        prev = Some((s.t_ms, x));
-                        any = true;
                     }
                     if any {
                         if let Ok(p) = line.build() {
@@ -818,7 +828,7 @@ impl SettingsView {
             .text_xs()
             .text_color(theme.muted_foreground)
             .children(["100%", "75%", "50%", "25%", "0%"]);
-        let x_ticks: Vec<String> = if h.effective_span() != Span::Day {
+        let x_ticks: Vec<String> = if h.span != Span::Day {
             (0..=4)
                 .map(|i| log::format_local_hm(start + (end - start) * i / 4))
                 .collect()
@@ -871,71 +881,34 @@ impl SettingsView {
             .child(div().flex_1().min_h(px(120.0)).flex().child(y_labels).child(graph))
             .child(x_labels)
     }
+}
 
-    fn history_table(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows = Rc::clone(&self.history.table);
-        let theme = cx.theme().clone();
-        let mono = theme.mono_font_family.clone();
-        let widths = [TIME_WIDTH, px(120.0), px(120.0), px(80.0), px(80.0)];
-        // Time is monospaced so the column lines up; the rest are numbers
-        // right-aligned under their headings.
-        let cell = {
-            let mono = mono.clone();
-            move |i: usize, text: String| {
-                let c = div().w(widths[i]).flex_shrink_0().whitespace_nowrap().child(text);
-                if i == 0 { c.font_family(mono.clone()) } else { c.text_right() }
-            }
-        };
-        let headers: [(&str, &str); 5] = [
-            ("Time", "When the daemon took the reading"),
-            ("Ambient", "Room light from the webcam, 0 (dark) to 255 (bright)"),
-            ("Screen", "How bright the screen content is, 0 (black) to 255 (white)"),
-            ("Target", "The brightness the daemon is aiming for, from ambient, screen and your settings"),
-            ("Applied", "The brightness it actually set, after smoothing, as a share of the panel's maximum"),
+#[cfg(test)]
+mod tests {
+    use super::Step::{Line, Move};
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn readings_hold_until_the_next_and_keep_spikes() {
+        let readings = [
+            (0, 0.0, 0.5),
+            // Three in one column, spiking.
+            (50_000, 10.1, 0.5),
+            (50_100, 10.4, 1.0),
+            (50_200, 10.8, 0.4),
+            // Quiet for too long.
+            (900_000, 200.0, 0.7),
         ];
-        let header = div()
-            .flex_shrink_0()
-            .h(ROW_HEIGHT)
-            .w_full()
-            .px_4()
-            .flex()
-            .items_center()
-            .gap_3()
-            .text_sm()
-            .bg(theme.table_head)
-            .text_color(theme.table_head_foreground)
-            .border_b_1()
-            .border_color(theme.border)
-            .children(headers.into_iter().enumerate().map(|(i, (name, hint))| {
-                let c = div().id(("history-col", i)).w(widths[i]).flex_shrink_0().child(name);
-                let c = if i == 0 { c } else { c.text_right() };
-                c.tooltip(move |window, cx| Tooltip::new(hint).build(window, cx))
-            }));
-        let list = uniform_list("history-table", rows.len(), move |range, _window, _cx| {
-            range
-                .map(|i| {
-                    let s = &rows[i];
-                    div()
-                        .h(ROW_HEIGHT)
-                        .w_full()
-                        .px_4()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .text_sm()
-                        .border_b_1()
-                        .border_color(theme.table_row_border)
-                        .child(cell(0, log::format_local(s.t_ms)))
-                        .child(cell(1, s.ambient.to_string()))
-                        .child(cell(2, s.content.to_string()))
-                        .child(cell(3, format!("{:.0}%", s.target_frac() * 100.0)))
-                        .child(cell(4, format!("{:.0}%", s.applied_frac() * 100.0)))
-                })
-                .collect()
-        })
-        .track_scroll(&self.history.table_scroll)
-        .flex_1()
-        .min_h_0();
-        div().size_full().flex().flex_col().child(header).child(list)
+        assert_eq!(
+            steps_of(readings.into_iter()),
+            [
+                Move(0.0, 0.5),
+                Line(10.0, 0.5),
+                Line(10.0, 0.4),
+                Line(10.0, 1.0),
+                Line(10.0, 0.4),
+                Move(200.0, 0.7),
+            ]
+        );
     }
 }

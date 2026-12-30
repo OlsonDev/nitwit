@@ -37,11 +37,10 @@ an all-white screen and an all-black one would get in the current light:
 
 The daemon records what it does in `~/.local/state/nitwit`: events (settings
 changes, power and battery state, screen-capture sessions, errors) as lines of
-JSON, and every brightness reading in a compact binary file per day. The Logs
+JSON, and the brightness readings in a compact binary file per day. The Logs
 tab is a feed of the events, newest first, with filter chips for Settings, App
-state, Brightness and Verbose and an "Errors only" switch. A brightness line
-appears each time the panel settles at a new level, with the webcam and screen
-luma readings it settled on:
+state and Verbose and an "Errors only" switch. The readings are on the History
+tab.
 
 <p align="center">
   <img src="assets/screenshots/logs-feed.png" alt="The Logs tab with every chip on: brightness changes with their webcam and screen readings, a bias change, power and capture events, and errors from Power and Webcam in red" width="600" />
@@ -49,16 +48,17 @@ luma readings it settled on:
 
 ### History
 
-The History tab graphs those readings. There are lines for the current and
-target brightness, what an all-white screen would have got, and the webcam and
-screen readings, over two shades: the brightness range set at the time, and
-darker within it what the light then allowed. **Live** (the default) slides
-along the last 15 minutes; **1 hour** and **24 hours** show a clock hour or a
-calendar day, with ‹ and › stepping to the nearest one that has data and **Now**
-(or **Today**) jumping back; **Fit day** zooms to a day's first and last
-readings, and **Fit visited** keeps the widest span of the days you have looked
-at. The Table view lists the same day's readings. Below 830 px the span control
-becomes a dropdown.
+The History tab graphs those readings, each holding until the next; where many
+fall in one pixel, the line covers their whole range, so a momentary spike still
+shows. There are lines for the current and target brightness, what an all-white
+screen would have got, and the webcam and screen readings, over two shades: the
+brightness range set at the time, and darker within it what the light then
+allowed. **Live** (the default) slides along the last 15 minutes; **1 hour** and
+**24 hours** show a clock hour or a calendar day, with ‹ and › stepping to the
+nearest one that has data and **Now** (or **Today**) jumping back; **Fit day**
+zooms to a day's first and last readings, and **Fit visited** keeps the widest
+span of the days you have looked at. In a window narrower than 700 px the span
+control becomes a dropdown.
 
 <p align="center">
   <img src="assets/screenshots/history-graph.png" alt="The History tab showing a day as eight colored lines in Fit day mode, the span control as a button group, the pointer over the graph, and the status bar showing the values at that moment" width="640" />
@@ -66,10 +66,6 @@ becomes a dropdown.
 <p align="center">
   <img src="assets/screenshots/history-narrow.png" alt="The History tab at the default width, where the span control is a dropdown, showing yesterday in 24 hours mode with gaps where the laptop was asleep" width="600" />
 </p>
-<p align="center">
-  <img src="assets/screenshots/history-table.png" alt="The History tab's Table view listing a day's readings: time, ambient, screen, target and applied" width="600" />
-</p>
-
 On this tab the status bar doubles as the graph's legend: each number with a
 line is tinted in its line's color, clicking it shows or hides the line, and while the
 pointer is over the graph the numbers show that moment's values. Their
@@ -170,8 +166,11 @@ Two brightness signals are combined every cycle:
 
 When the room is dark *and* the content is bright, the panel dims toward a
 floor (never fully black). When the room is bright, or the content is dark,
-brightness stays high. The target is smoothed with an exponential moving
-average (the Smoothing slider) so it doesn't flicker or jump.
+brightness stays high. The panel **dims at once**, as soon as a brighter frame
+is captured, and **brightens gradually**, over the time set by the Brighten over
+slider. Changes under 1% are ignored, so sensor noise doesn't make it wander.
+The webcam also sees the screen's own light on whoever is in front of it, so an
+estimate of that is taken out of each reading before it counts as the room's.
 
 The brightness range fixes both ends: a black screen or a bright room gets the
 maximum, and a white screen in a dark room gets the minimum. The path between
@@ -189,10 +188,11 @@ else; click it again, or the large image, to let it go.
 sooner, above 1 stays bright longer, and 1 is the curve as drawn. Double-click the
 thumb of the slider beside the graph to go back to 1.
 
-Power state matters throughout: on AC, sampling runs every 5 s; on battery it
-is throttled (every 20 s, then every 45 s below a configurable charge); below
-a low-battery floor, sampling stops entirely until charge recovers. The three
-charge levels are set on the Battery tab.
+Power state matters throughout. A change on screen is answered at once either
+way; on AC the webcam is held open, while on battery it is only opened every
+20 s, then every 45 s below a configurable charge. Below a low-battery floor,
+sampling stops entirely until charge recovers. The three charge levels are set
+on the Battery tab.
 
 ## Under the hood
 
@@ -225,8 +225,7 @@ battery.
   is ever in flight, checked with a non-blocking `vkGetFenceStatus` (never
   `vkWaitForFences`), and a frame that arrives while the GPU is still busy is
   dropped. The result is published as the bits of an `f64` in an `AtomicU64`,
-  so the main loop reads it lock-free, whenever it likes. The EMA smoothing
-  absorbs the resulting jitter.
+  so the main loop reads it lock-free, whenever it likes.
 - The intermediate mip levels are only read back for the app's "Captured
   brightness" thumbnails when the app asks for them (a flag in shared memory,
   below), so with the window closed the extra blits and readbacks never run.
@@ -261,7 +260,7 @@ accept loop on either side:
 - *Live samples*: a single-writer ring of 1,024 readings and an atomic count
   of how many were ever written. The writer fills a slot then bumps the count;
   a reader copies out whatever is newer than the count it last saw, and drops
-  a batch if the writer lapped it (over an hour at one reading per 5 s) rather
+  a batch if the writer lapped it (a minute and a half at ten readings a second) rather
   than return torn slots. This is what makes the History tab's Live view
   update the moment a reading is taken, instead of up to a minute later.
 
@@ -284,19 +283,20 @@ accept loop on either side:
   over a channel.
 
 **A log that is cheap to keep.** Rare events (setting changes, power and
-capture state, errors) are lines of JSON in `events.jsonl`. The readings, one
-every few seconds, would be about 2 MB a day as JSON, so they go in a binary
-column store, `brightness-YYYY-MM-DD.bin`:
+capture state, errors) are lines of JSON in `events.jsonl`. A reading is taken
+when something changes, at most every 100 ms except when the panel dims, and at
+least once a minute. They go in a binary column store,
+`brightness-YYYY-MM-DD.bin`:
 - Each block holds the readings for a stretch with the same range settings and
   is written column by column, because a column of small deltas compresses far
   better than interleaved rows.
-- **Delta-of-delta encoding** for timestamps (the sampling interval is a
-  constant 5 s, so nearly every entry is 0) and plain **deltas** for ambient,
+- **Delta-of-delta encoding** for timestamps, and plain **deltas** for ambient,
   content, target and applied brightness, all as **zigzag varints** so small
-  negative steps stay one byte.
+  steps stay one byte.
 - Each block is then **zlib**-compressed (`flate2`) and appended with a length
   prefix: a crash or partial write can only damage the last block, which
-  readers skip. Roughly 7 bytes per reading in practice.
+  readers skip. Roughly 6 to 8 bytes per reading when busy, and
+  up to 40 for one alone in its block.
 - The settings in force (min, max, bias, curve) are stored per block, so the History
   graph's range lines show the settings each day was recorded under, not
   today's.

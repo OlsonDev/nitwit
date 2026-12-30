@@ -63,9 +63,10 @@ impl LiveScreenCapture {
     ///
     /// **Shows the screen-share picker dialog the first time it runs** — the
     /// caller must warn the user before calling this.
-    pub fn start() -> Result<Self> {
+    /// Starts capturing, raising `changed` as soon as the content's luma does.
+    pub fn start(changed: Arc<crate::Signal>) -> Result<Self> {
         let luma = Arc::new(AtomicU64::new(f64::to_bits(128.0)));
-        let thumbs = Arc::new(SharedThumbs::default());
+        let thumbs = Arc::new(SharedThumbs { changed, ..Default::default() });
         let captured_brightness_enabled = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
 
@@ -132,6 +133,8 @@ impl LiveScreenCapture {
 /// What the capture thread and its readers share about thumbnails.
 #[derive(Default)]
 struct SharedThumbs {
+    /// Raised when the screen's luma changes.
+    changed: Arc<crate::Signal>,
     latest: Mutex<Option<Captured>>,
     /// The preview size wanted, width in the high half; 0 for none.
     preview: AtomicU64,
@@ -1321,10 +1324,14 @@ fn run_stream(
                 Ok((src_image, src_memory)) => {
                     // Vulkan took ownership of the fd on a successful import.
                     std::mem::forget(fd);
+                    let before = user_data.luma.load(Ordering::Relaxed);
                     if let Err(e) =
                         pipeline.submit(user_data.gpu, src_image, src_memory, &user_data.luma)
                     {
                         log::error("capture", format!("submitting the GPU mip chain failed: {e:#}"));
+                    }
+                    if user_data.luma.load(Ordering::Relaxed) != before {
+                        user_data.thumbs.changed.raise();
                     }
                 }
                 Err(e) => {

@@ -48,7 +48,8 @@ pub fn spawn(capture: Arc<LiveScreenCapture>, ambient: Arc<AmbientFeed>) {
                 capture.set_captured_brightness_enabled(count > 0, color, previews[1]);
                 ambient.set_captured_brightness_enabled(count > 0, color, previews[0]);
 
-                let from = (count, previews, capture.generation(), ambient.generation());
+                let room = ambient.room();
+                let from = (count, previews, capture.generation(), ambient.generation(), room);
                 if count > 0 && published != Some(from) {
                     let webcam = ambient.thumbnails();
                     let screen = capture.captured_brightness_thumbnails();
@@ -57,7 +58,7 @@ pub fn spawn(capture: Arc<LiveScreenCapture>, ambient: Arc<AmbientFeed>) {
                         captured.as_ref()?.preview.as_ref().filter(|_| wanted.is_some())
                     });
                     shm.write_snapshot(
-                        ambient.luma(),
+                        room,
                         &row(webcam.as_ref(), ambient.luma(), count),
                         capture.content_luma(),
                         &row(screen.as_ref(), capture.content_luma(), count),

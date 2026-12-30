@@ -475,6 +475,11 @@ pub struct AmbientFeed {
     preview: AtomicU64,
     /// Counts the thumbnails stored, so readers can skip unchanged ones.
     generation: AtomicU64,
+    /// Counts the readings taken.
+    readings: AtomicU64,
+    /// The latest reading with the screen's glow taken out, as the main loop
+    /// worked it out.
+    room: AtomicU64,
     captured_brightness_enabled: AtomicBool,
     again: AtomicBool,
     color: AtomicBool,
@@ -492,6 +497,8 @@ impl AmbientFeed {
             thumbs: Mutex::new(None),
             preview: AtomicU64::new(0),
             generation: AtomicU64::new(0),
+            readings: AtomicU64::new(0),
+            room: AtomicU64::new(f64::to_bits(128.0)),
             captured_brightness_enabled: AtomicBool::new(false),
             again: AtomicBool::new(false),
             color: AtomicBool::new(false),
@@ -527,6 +534,23 @@ impl AmbientFeed {
 
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Relaxed)
+    }
+
+    pub fn readings(&self) -> u64 {
+        self.readings.load(Ordering::Acquire)
+    }
+
+    pub fn room(&self) -> f64 {
+        f64::from_bits(self.room.load(Ordering::Relaxed))
+    }
+
+    pub fn set_room(&self, luma: f64) {
+        self.room.store(luma.to_bits(), Ordering::Relaxed);
+    }
+
+    fn set_luma(&self, luma: f64) {
+        self.luma.store(luma.to_bits(), Ordering::Relaxed);
+        self.readings.fetch_add(1, Ordering::Release);
     }
 
     pub fn luma(&self) -> f64 {
@@ -574,7 +598,7 @@ impl AmbientFeed {
         *last = Instant::now();
         if !self.captured_brightness_enabled.load(Ordering::Relaxed) {
             if let Ok(luma) = mean_luma(decoder, buf, mode) {
-                self.luma.store(luma.to_bits(), Ordering::Relaxed);
+                self.set_luma(luma);
             }
             return;
         }
@@ -583,7 +607,7 @@ impl AmbientFeed {
         let preview = (packed != 0).then_some(((packed >> 32) as u32, packed as u32));
         // The thumbnails' decode serves the reading too.
         if let Ok((captured, luma)) = captured_from(decoder, buf, mode, color, preview) {
-            self.luma.store(luma.to_bits(), Ordering::Relaxed);
+            self.set_luma(luma);
             *self.thumbs.lock().unwrap() = Some(captured);
             self.generation.fetch_add(1, Ordering::Relaxed);
         }
