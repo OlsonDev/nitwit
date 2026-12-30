@@ -33,7 +33,8 @@ struct Slot {
     cfg_min_pm: u16,
     cfg_max_pm: u16,
     cfg_bias_pm: u16,
-    _pad: [u8; 6],
+    cfg_curve: [u8; 4],
+    _pad: [u8; 2],
 }
 
 #[repr(C)]
@@ -101,7 +102,8 @@ impl LiveRing {
             cfg_min_pm: s.cfg_min_pm,
             cfg_max_pm: s.cfg_max_pm,
             cfg_bias_pm: s.cfg_bias_pm,
-            _pad: [0; 6],
+            cfg_curve: s.cfg_curve,
+            _pad: [0; 2],
         };
         // SAFETY: `n % SLOTS` is in bounds, and only the daemon writes.
         unsafe {
@@ -139,6 +141,7 @@ impl LiveRing {
                 cfg_min_pm: slot.cfg_min_pm,
                 cfg_max_pm: slot.cfg_max_pm,
                 cfg_bias_pm: slot.cfg_bias_pm,
+                cfg_curve: slot.cfg_curve,
             });
         }
         let after = self.count().load(Ordering::Acquire);
@@ -165,6 +168,7 @@ mod tests {
             cfg_min_pm: 500,
             cfg_max_pm: 1000,
             cfg_bias_pm: 900,
+            cfg_curve: [33, 33, 67, 67],
         }
     }
 

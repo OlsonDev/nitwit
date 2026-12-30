@@ -6,10 +6,10 @@
 //! so new readings appear as they are taken rather than a minute later when
 //! the daemon flushes a block.
 //!
-//! Each reading carries the range settings it was taken under, so the
-//! "Minimum"/"Maximum" lines are the status bar's centre cells (what an
-//! all-white / all-black screen would get at that ambient light) as they were
-//! at the time, not as today's settings would compute them.
+//! Each reading carries the settings it was taken under, so the "All-white
+//! screen" line (the lower figure of the status bar's range) and the shading
+//! behind the lines are as they were at the time, not as today's settings
+//! would have them.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -73,10 +73,9 @@ const LIVE_SLACK_MS: i64 = 5_000;
 pub(crate) enum Series {
     Current,
     Target,
-    Minimum,
-    Maximum,
-    MinimumBias,
-    MaximumBias,
+    /// What an all-white screen would have got: the lowest the content could
+    /// take the brightness in that light.
+    White,
     Ambient,
     Screen,
 }
@@ -84,27 +83,11 @@ pub(crate) enum Series {
 /// Back to front: Screen luma jumps between the extremes, so it goes under
 /// everything; Target is drawn before Current so Current covers it except
 /// where Current lags behind.
-const DRAW_ORDER: [Series; 8] = [
-    Series::Screen,
-    Series::Ambient,
-    Series::MaximumBias,
-    Series::MinimumBias,
-    Series::Maximum,
-    Series::Minimum,
-    Series::Target,
-    Series::Current,
-];
+const DRAW_ORDER: [Series; 5] =
+    [Series::Screen, Series::Ambient, Series::White, Series::Target, Series::Current];
 
-pub(crate) const ALL: [Series; 8] = [
-    Series::Current,
-    Series::Target,
-    Series::Minimum,
-    Series::Maximum,
-    Series::MinimumBias,
-    Series::MaximumBias,
-    Series::Ambient,
-    Series::Screen,
-];
+pub(crate) const ALL: [Series; 5] =
+    [Series::Current, Series::Target, Series::White, Series::Ambient, Series::Screen];
 
 impl Series {
     /// 0..=1 for this series at a reading.
@@ -112,25 +95,18 @@ impl Series {
         match self {
             Series::Current => s.applied_frac(),
             Series::Target => s.target_frac(),
-            Series::Minimum => s.ranges().white_before,
-            Series::Maximum => s.ranges().black_before,
-            Series::MinimumBias => s.ranges().white_after,
-            Series::MaximumBias => s.ranges().black_after,
+            Series::White => s.range().0,
             Series::Ambient => f64::from(s.ambient) / 255.0,
             Series::Screen => f64::from(s.content) / 255.0,
         }
     }
 
-    /// Fixed colors that stay distinguishable on dark and light themes; the
-    /// related pairs (plain / bias) share a hue.
+    /// Fixed colors that stay distinguishable on dark and light themes.
     pub(crate) fn color(self, dark: bool) -> Hsla {
         let (h, s, l) = match self {
             Series::Current => (0.50, 0.60, 0.72),
             Series::Target => (0.58, 0.85, 0.60),
-            Series::Minimum => (0.08, 0.90, 0.58),
-            Series::Maximum => (0.00, 0.80, 0.62),
-            Series::MinimumBias => (0.08, 0.50, 0.75),
-            Series::MaximumBias => (0.00, 0.45, 0.78),
+            Series::White => (0.08, 0.90, 0.58),
             Series::Ambient => (0.38, 0.70, 0.50),
             Series::Screen => (0.78, 0.60, 0.68),
         };
@@ -147,7 +123,7 @@ pub struct HistoryState {
     /// 0 = today, -1 = yesterday, …
     pub day: i32,
     pub view: View,
-    pub(crate) shown: [bool; 8],
+    pub(crate) shown: [bool; 5],
     span: Span,
     /// Start of the graph window (`Span::Live` and `Span::Hour`).
     win_start: i64,
@@ -182,7 +158,7 @@ impl HistoryState {
         Self {
             day: 0,
             view: View::Graph,
-            shown: [true; 8],
+            shown: [true; 5],
             span: Span::Live,
             win_start: 0,
             hours: BTreeMap::new(),
@@ -759,6 +735,33 @@ impl SettingsView {
                     line.line_to(point(x, bounds.bottom()));
                     if let Ok(p) = line.build() {
                         window.paint_path(p, grid.opacity(0.5));
+                    }
+                }
+
+                // Behind the lines, two shades: faint over the brightness
+                // range set at the time, and a second coat over what the light
+                // then allowed, from an all-white screen to an all-black one.
+                let now = log::now_ms().min(end);
+                let shade = cursor.opacity(0.09);
+                for i in visible.0..visible.1 {
+                    let s = &samples[i];
+                    // Held until the next reading, or until now, if the
+                    // daemon wasn't quiet in between.
+                    let next = samples.get(i + 1).map_or(now, |next| next.t_ms);
+                    if next - s.t_ms > GAP_MS {
+                        continue;
+                    }
+                    // Whole pixels, so that neighbors neither overlap nor
+                    // leave a seam.
+                    let (from, to) = (x_of(s.t_ms).floor(), x_of(next).floor());
+                    if to <= from {
+                        continue;
+                    }
+                    for (low, high) in [s.limits(), s.range()] {
+                        window.paint_quad(fill(
+                            Bounds::from_corners(point(from, y_of(high)), point(to, y_of(low))),
+                            shade,
+                        ));
                     }
                 }
 

@@ -13,22 +13,21 @@ laptop doesn't have one.
 ### The status bar
 
 The bar along the bottom of the window shows whether the daemon is running
-(with a button to start or restart it), the brightness ranges currently in
-use, the webcam and screen readings, and the current and target screen
+(with a button to start or restart it), the range of brightness the
+current light allows, the webcam and screen readings, and the current and target screen
 brightness. Hover the daemon state for what it is and a button to restart it:
 
 <p align="center">
   <img src="assets/screenshots/status-tooltip-daemon.png" alt="Hovering the daemon state shows Daemon running and a Restart the daemon action" width="560" />
 </p>
 
-The two zones to the right each have a single tooltip that stays open and
+The two zones on the right each have a single tooltip that stays open and
 follows the pointer: it is centered on it, and the line under the pointer gets
-a chevron and the foreground color while the rest are muted. The ranges are the
-minimum brightness (for all-white content) and maximum (for all-black content),
-each before and after the bias is applied:
+a chevron and the foreground color while the rest are muted. The range is what
+an all-white screen and an all-black one would get in the current light:
 
 <p align="center">
-  <img src="assets/screenshots/status-tooltip-ranges.png" alt="Hovering the brightness ranges lists the maximum brightness for all-black content and the minimum for all-white content, each before and after bias, with the hovered row marked by a chevron and the rest muted" width="560" />
+  <img src="assets/screenshots/status-tooltip-ranges.png" alt="Hovering the brightness range lists what an all-white and an all-black screen would get" width="560" />
 </p>
 <p align="center">
   <img src="assets/screenshots/status-tooltip-legend.png" alt="Hovering the readings on the right explains each: ambient light from the webcam, screen content luma, current screen brightness and target screen brightness, with the hovered row marked by a chevron" width="560" />
@@ -50,13 +49,16 @@ luma readings it settled on:
 
 ### History
 
-The History tab graphs those readings. **Live** (the default) slides along the
-last 15 minutes; **1 hour** and **24 hours** show a clock hour or a calendar
-day, with ‹ and › stepping to the nearest one that has data and **Now** (or
-**Today**) jumping back; **Fit day** zooms to a day's first and last readings,
-and **Fit visited** keeps the widest span of the days you have looked at. The
-Table view lists the same day's readings. Below 830 px the span control becomes
-a dropdown.
+The History tab graphs those readings. There are lines for the current and
+target brightness, what an all-white screen would have got, and the webcam and
+screen readings, over two shades: the brightness range set at the time, and
+darker within it what the light then allowed. **Live** (the default) slides
+along the last 15 minutes; **1 hour** and **24 hours** show a clock hour or a
+calendar day, with ‹ and › stepping to the nearest one that has data and **Now**
+(or **Today**) jumping back; **Fit day** zooms to a day's first and last
+readings, and **Fit visited** keeps the widest span of the days you have looked
+at. The Table view lists the same day's readings. Below 830 px the span control
+becomes a dropdown.
 
 <p align="center">
   <img src="assets/screenshots/history-graph.png" alt="The History tab showing a day as eight colored lines in Fit day mode, the span control as a button group, the pointer over the graph, and the status bar showing the values at that moment" width="640" />
@@ -68,13 +70,13 @@ a dropdown.
   <img src="assets/screenshots/history-table.png" alt="The History tab's Table view listing a day's readings: time, ambient, screen, target and applied" width="600" />
 </p>
 
-On this tab the status bar doubles as the graph's legend: each number is
-tinted in its line's color, clicking it shows or hides the line, and while the
+On this tab the status bar doubles as the graph's legend: each number with a
+line is tinted in its line's color, clicking it shows or hides the line, and while the
 pointer is over the graph the numbers show that moment's values. Their
 tooltips name the lines and draw a short sample of each:
 
 <p align="center">
-  <img src="assets/screenshots/history-tooltip-ranges.png" alt="Hovering a range on the History tab lists the four maximum and minimum lines with graph-colored swatches, and a Toggle footer with a sample of the hovered line" width="560" />
+  <img src="assets/screenshots/history-tooltip-ranges.png" alt="Hovering the range on the History tab names the all-white line, with a Toggle footer showing a sample of it" width="560" />
 </p>
 <p align="center">
   <img src="assets/screenshots/history-tooltip-legend.png" alt="Hovering the readings on the History tab lists the ambient, screen, current and target lines in their colors" width="560" />
@@ -169,12 +171,21 @@ Two brightness signals are combined every cycle:
 When the room is dark *and* the content is bright, the panel dims toward a
 floor (never fully black). When the room is bright, or the content is dark,
 brightness stays high. The target is smoothed with an exponential moving
-average (the Smoothing slider) so it doesn't flicker or jump, and the bias
-slider scales the whole range up or down.
+average (the Smoothing slider) so it doesn't flicker or jump.
+
+The brightness range fixes both ends: a black screen or a bright room gets the
+maximum, and a white screen in a dark room gets the minimum. The path between
+them is a curve you draw on the Brightness tab by dragging its two control points;
+**Straight** puts them back on a straight line. The target icon shows where the
+latest reading falls; hover it for the brightness that asks for.
+
+**Bias** (0.2 to 1.8) bends the drawn curve without changing it: below 1 dims
+sooner, above 1 stays bright longer, and 1 is the curve as drawn.
 
 Power state matters throughout: on AC, sampling runs every 5 s; on battery it
 is throttled (every 20 s, then every 45 s below a configurable charge); below
-a low-battery floor, sampling stops entirely until charge recovers.
+a low-battery floor, sampling stops entirely until charge recovers. The three
+charge levels are set on the Battery tab.
 
 ## Under the hood
 
@@ -274,7 +285,7 @@ column store, `brightness-YYYY-MM-DD.bin`:
 - Each block is then **zlib**-compressed (`flate2`) and appended with a length
   prefix: a crash or partial write can only damage the last block, which
   readers skip. Roughly 7 bytes per reading in practice.
-- The settings in force (min, max, bias) are stored per block, so the History
+- The settings in force (min, max, bias, curve) are stored per block, so the History
   graph's range lines show the settings each day was recorded under, not
   today's.
 

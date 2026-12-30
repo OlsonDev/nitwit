@@ -195,6 +195,7 @@ fn run_cycle(
         cfg_min_pm: (cfg.min_brightness_frac * 1000.0).round().clamp(0.0, 65_535.0) as u16,
         cfg_max_pm: (cfg.max_brightness_frac * 1000.0).round().clamp(0.0, 65_535.0) as u16,
         cfg_bias_pm: (cfg.bias * 1000.0).round().clamp(0.0, 65_535.0) as u16,
+        cfg_curve: cfg.curve.percents(),
     });
 }
 

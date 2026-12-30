@@ -14,6 +14,33 @@ pub mod captured_brightness_shm;
 pub mod live_samples;
 pub mod log;
 
+/// A cubic Bézier from (0, 0), the maximum brightness, to (1, 1), the minimum,
+/// given by its two control points. X is discomfort and Y is how far from the
+/// maximum toward the minimum to dim, both 0..=1; within those limits more
+/// discomfort never brightens the screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Curve {
+    pub x1: f64,
+    pub y1: f64,
+    pub x2: f64,
+    pub y2: f64,
+}
+
+impl Curve {
+    /// The straight line, with its control points spread along it.
+    pub const STRAIGHT: Self = Self { x1: 0.33, y1: 0.33, x2: 0.67, y2: 0.67 };
+
+    /// The control points as whole percents, the form readings record.
+    pub fn percents(self) -> [u8; 4] {
+        [self.x1, self.y1, self.x2, self.y2].map(|v| (v.clamp(0.0, 1.0) * 100.0).round() as u8)
+    }
+
+    pub fn from_percents(p: [u8; 4]) -> Self {
+        let [x1, y1, x2, y2] = p.map(|v| f64::from(v) / 100.0);
+        Self { x1, y1, x2, y2 }
+    }
+}
+
 /// All the user-tunable knobs, plus the fixed timing constants that aren't
 /// meant to be user-facing (yet) but live here so every binary agrees on them.
 #[derive(Debug, Clone, PartialEq)]
@@ -24,9 +51,12 @@ pub struct Config {
     pub min_brightness_frac: f64,
     /// Never auto-dim above this fraction (normally 1.0).
     pub max_brightness_frac: f64,
-    /// Overall bias: 1.0 = normal, lower = generally dimmer, higher = generally
-    /// brighter, for a temporary "I want it dimmer for a while" override.
+    /// Bends the whole drawn curve (0.2..=1.8): 1.0 leaves it as drawn, lower
+    /// dims sooner, higher holds brighter longer. Neither end of the range
+    /// moves.
     pub bias: f64,
+    /// The dimming curve as drawn, from the maximum to the minimum.
+    pub curve: Curve,
     /// Smoothing factor per sample, toward the new target (0..1, higher = snappier).
     pub ema_alpha: f64,
     pub ac_interval_ms: u64,
@@ -44,6 +74,7 @@ impl Default for Config {
             min_brightness_frac: 0.15,
             max_brightness_frac: 1.0,
             bias: 1.0,
+            curve: Curve::STRAIGHT,
             ema_alpha: 0.3,
             ac_interval_ms: 5_000,
             battery_interval_normal_ms: 20_000,
@@ -65,6 +96,10 @@ impl Config {
             ("min_brightness_frac", self.min_brightness_frac.to_string()),
             ("max_brightness_frac", self.max_brightness_frac.to_string()),
             ("bias", self.bias.to_string()),
+            ("curve_x1", self.curve.x1.to_string()),
+            ("curve_y1", self.curve.y1.to_string()),
+            ("curve_x2", self.curve.x2.to_string()),
+            ("curve_y2", self.curve.y2.to_string()),
             ("ema_alpha", self.ema_alpha.to_string()),
             ("ac_interval_ms", self.ac_interval_ms.to_string()),
             (
@@ -85,10 +120,21 @@ impl Config {
     }
 
     /// The settings that differ from `old`, as `(key, old value, new value)`.
+    /// Each of the curve's handles is one setting here, though the file keeps
+    /// its two coordinates apart.
     pub fn changes_from(&self, old: &Config) -> Vec<(&'static str, String, String)> {
-        old.settings()
+        let shown = |config: &Config| {
+            let handle = |x: f64, y: f64| format!("({x:.2}, {y:.2})");
+            let Curve { x1, y1, x2, y2 } = config.curve;
+            let mut settings = config.settings();
+            settings.retain(|(key, _)| !key.starts_with("curve_"));
+            settings.push(("bright_handle", handle(x1, y1)));
+            settings.push(("dark_handle", handle(x2, y2)));
+            settings
+        };
+        shown(old)
             .into_iter()
-            .zip(self.settings())
+            .zip(shown(self))
             .filter(|((_, a), (_, b))| a != b)
             .map(|((key, a), (_, b))| (key, a, b))
             .collect()
@@ -132,6 +178,12 @@ impl Config {
             min_brightness_frac: get("min_brightness_frac", defaults.min_brightness_frac),
             max_brightness_frac: get("max_brightness_frac", defaults.max_brightness_frac),
             bias: get("bias", defaults.bias),
+            curve: Curve {
+                x1: get("curve_x1", defaults.curve.x1),
+                y1: get("curve_y1", defaults.curve.y1),
+                x2: get("curve_x2", defaults.curve.x2),
+                y2: get("curve_y2", defaults.curve.y2),
+            },
             ema_alpha: get("ema_alpha", defaults.ema_alpha),
             ac_interval_ms: get_u64("ac_interval_ms", defaults.ac_interval_ms),
             battery_interval_normal_ms: get_u64(
@@ -172,6 +224,10 @@ impl Config {
             .set("min_brightness_frac", self.min_brightness_frac.to_string())
             .set("max_brightness_frac", self.max_brightness_frac.to_string())
             .set("bias", self.bias.to_string())
+            .set("curve_x1", self.curve.x1.to_string())
+            .set("curve_y1", self.curve.y1.to_string())
+            .set("curve_x2", self.curve.x2.to_string())
+            .set("curve_y2", self.curve.y2.to_string())
             .set("ema_alpha", self.ema_alpha.to_string())
             .set("ac_interval_ms", self.ac_interval_ms.to_string())
             .set(
@@ -254,7 +310,52 @@ pub struct ConfigWatcher {
     _handle: std::thread::JoinHandle<()>,
 }
 
-/// Dark room + bright/white content => dim, biased and clamped per config.
+/// A cubic Bézier coordinate at parameter `t`, from 0 to 1 through controls
+/// `a` and `b`.
+fn bezier(a: f64, b: f64, t: f64) -> f64 {
+    let rest = 1.0 - t;
+    3.0 * rest * rest * t * a + 3.0 * rest * t * t * b + t * t * t
+}
+
+/// How far toward the minimum (0..=1) the drawn curve dims at a discomfort
+/// (0..=1).
+pub fn dimming_curve(discomfort: f64, curve: Curve) -> f64 {
+    let [x1, y1, x2, y2] = [curve.x1, curve.y1, curve.x2, curve.y2].map(|v| v.clamp(0.0, 1.0));
+    // X never decreases along the curve, so bisect for the parameter.
+    let (mut low, mut high) = (0.0_f64, 1.0_f64);
+    for _ in 0..50 {
+        let mid = (low + high) / 2.0;
+        if bezier(x1, x2, mid) < discomfort {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    bezier(y1, y2, (low + high) / 2.0)
+}
+
+/// The drawn curve's dimming bent by the bias, keeping 0 and 1 where they are.
+/// Biases the same distance either side of 1.0 bend by mirror-image amounts.
+fn apply_bias(dim: f64, bias: f64) -> f64 {
+    let bias = bias.clamp(0.2, 1.8);
+    let weight = if bias <= 1.0 { bias } else { 1.0 / (2.0 - bias) };
+    dim / (dim + weight * (1.0 - dim))
+}
+
+/// The dimming in effect: the drawn curve with the bias on top.
+pub fn dimming(discomfort: f64, curve: Curve, bias: f64) -> f64 {
+    apply_bias(dimming_curve(discomfort, curve), bias)
+}
+
+/// How uncomfortable the screen is (0..=1): bright content in a dark room.
+pub fn discomfort(ambient_luma: f64, content_luma: f64) -> f64 {
+    let ambient_norm = (ambient_luma / 255.0).clamp(0.0, 1.0);
+    let content_norm = (content_luma / 255.0).clamp(0.0, 1.0);
+    content_norm * (1.0 - ambient_norm)
+}
+
+/// Dark room + bright/white content => dim, along the configured curve from
+/// the maximum down to the minimum.
 /// Bright room, or dark content, stays near full brightness.
 pub fn target_fraction(ambient_luma: f64, content_luma: f64, cfg: &Config) -> f64 {
     // `f64::clamp` panics if min > max — and the config's min/max sliders
@@ -265,11 +366,8 @@ pub fn target_fraction(ambient_luma: f64, content_luma: f64, cfg: &Config) -> f6
     } else {
         (cfg.max_brightness_frac, cfg.min_brightness_frac)
     };
-    let ambient_norm = (ambient_luma / 255.0).clamp(0.0, 1.0);
-    let content_norm = (content_luma / 255.0).clamp(0.0, 1.0);
-    let discomfort = content_norm * (1.0 - ambient_norm);
-    let base = max_frac - discomfort * (max_frac - min_frac);
-    (base * cfg.bias).clamp(min_frac, max_frac)
+    let dim = dimming(discomfort(ambient_luma, content_luma), cfg.curve, cfg.bias);
+    (max_frac - dim * (max_frac - min_frac)).clamp(min_frac, max_frac)
 }
 
 /// One stage of a brightness-averaging pyramid (webcam or screen), as a
@@ -304,4 +402,59 @@ pub fn pick_captured_brightness_levels(levels: u32) -> Vec<u32> {
     let (second, fourth) = (even(2), even(3));
     let third = (second + fourth + 1) / 2;
     vec![0, second, third, fourth, last]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn curves() -> impl Iterator<Item = Curve> {
+        let steps = [0.0, 0.25, 0.5, 0.75, 1.0];
+        (0..625).map(move |i: usize| Curve {
+            x1: steps[i % 5],
+            y1: steps[i / 5 % 5],
+            x2: steps[i / 25 % 5],
+            y2: steps[i / 125],
+        })
+    }
+
+    #[test]
+    fn the_default_curve_is_a_straight_line() {
+        for i in 0..=10 {
+            let d = f64::from(i) / 10.0;
+            assert!((dimming(d, Curve::STRAIGHT, 1.0) - d).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn every_curve_keeps_its_ends_and_never_brightens_with_discomfort() {
+        for curve in curves() {
+            for bias in [0.2, 0.8, 1.0, 1.25, 1.8] {
+                assert!(dimming(0.0, curve, bias).abs() < 1e-4, "{curve:?}");
+                assert!((dimming(1.0, curve, bias) - 1.0).abs() < 1e-4, "{curve:?}");
+                let mut last = 0.0;
+                for i in 0..=100 {
+                    let f = dimming(f64::from(i) / 100.0, curve, bias);
+                    assert!(f >= last - 1e-9, "{curve:?}, bias {bias}");
+                    last = f;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_low_bias_dims_sooner_without_lowering_the_maximum() {
+        let cfg = Config { min_brightness_frac: 0.35, bias: 0.8, ..Config::default() };
+        assert!((target_fraction(0.0, 0.0, &cfg) - 1.0).abs() < 1e-9);
+        assert!((target_fraction(0.0, 255.0, &cfg) - 0.35).abs() < 1e-9);
+        let unbiased = Config { bias: 1.0, ..cfg.clone() };
+        assert!(target_fraction(0.0, 128.0, &cfg) < target_fraction(0.0, 128.0, &unbiased));
+    }
+
+    #[test]
+    fn curves_survive_being_recorded_as_percents() {
+        for curve in curves() {
+            assert_eq!(Curve::from_percents(curve.percents()), curve);
+        }
+    }
 }

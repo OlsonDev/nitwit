@@ -470,6 +470,7 @@ mod tests {
             cfg_min_pm: 500,
             cfg_max_pm: 1000,
             cfg_bias_pm: 900,
+            cfg_curve: [33, 33, 67, 67],
         }
     }
 

@@ -29,12 +29,14 @@
 //! n   × zigzag varint ambient delta,
 //! n   × zigzag varint content delta,
 //! n   × zigzag varint target delta,
-//! n   × zigzag varint applied delta
+//! n   × zigzag varint applied delta,
+//! 4 × varint curve control point percents (absent in older blocks,
+//!     meaning a straight line)
 //! ```
 //!
-//! The four values before `n` are the panel maximum and the three settings
-//! that shape the brightness range (minimum, maximum and bias, in thousandths)
-//! in effect for the whole block; the writer starts a new block whenever any
+//! The four values before `n` are the panel maximum and the settings that shape
+//! the brightness curve (minimum, maximum and bias before it in thousandths,
+//! the curve at the end) in effect for the whole block; the writer starts a new block whenever any
 //! of them changes. The History tab's range lines are derived from these and
 //! each reading's ambient value, so past days show the settings they were
 //! recorded under, not today's.
@@ -214,6 +216,13 @@ pub fn setting_label(key: &str) -> &str {
         "min_brightness_frac" => "Minimum brightness",
         "max_brightness_frac" => "Maximum brightness",
         "bias" => "Bias",
+        "bright_handle" => "Bright handle",
+        "dark_handle" => "Dark handle",
+        // As logged before each handle was one entry.
+        "curve_x1" => "Bright handle X",
+        "curve_y1" => "Bright handle Y",
+        "curve_x2" => "Dark handle X",
+        "curve_y2" => "Dark handle Y",
         "ema_alpha" => "Smoothing",
         "ac_interval_ms" => "AC check interval",
         "battery_interval_normal_ms" => "Battery check interval",
@@ -237,12 +246,14 @@ pub fn format_setting_value(key: &str, raw: &str) -> String {
     match key {
         "min_brightness_frac" | "max_brightness_frac" => format!("{:.0}%", v * 100.0),
         "battery_low_pct" | "low_battery_sleep_pct" | "resume_pct" => format!("{v:.0}%"),
-        "bias" | "ema_alpha" => format!("{v:.2}"),
+        "bias" | "ema_alpha" | "curve_x1" | "curve_y1" | "curve_x2" | "curve_y2" => {
+            format!("{v:.2}")
+        }
         "ac_interval_ms" | "battery_interval_normal_ms" | "battery_interval_low_ms" => {
             if v % 1000.0 == 0.0 {
-                format!("{:.0} s", v / 1000.0)
+                format!("{:.0}s", v / 1000.0)
             } else {
-                format!("{v:.0} ms")
+                format!("{v:.0}ms")
             }
         }
         _ => raw.into(),
@@ -272,36 +283,30 @@ pub struct Sample {
     pub cfg_min_pm: u16,
     pub cfg_max_pm: u16,
     pub cfg_bias_pm: u16,
-}
-
-/// What an all-black and an all-white screen would be dimmed to at a
-/// reading's ambient light, before and after the bias (fractions, 0..=1).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Ranges {
-    pub black_before: f64,
-    pub black_after: f64,
-    pub white_before: f64,
-    pub white_after: f64,
+    /// The drawn curve in effect (see [`crate::Curve::percents`]).
+    pub cfg_curve: [u8; 4],
 }
 
 impl Sample {
-    /// The status bar's centre cells for this reading, from its ambient light
-    /// and the settings it was recorded under.
-    pub fn ranges(&self) -> Ranges {
-        let cfg = |bias: f64| crate::Config {
+    /// What an all-white and an all-black screen would have got at this
+    /// reading's ambient light, under the settings it was recorded with
+    /// (fractions, 0..=1). The status bar's centre cell.
+    pub fn range(&self) -> (f64, f64) {
+        let cfg = crate::Config {
             min_brightness_frac: f64::from(self.cfg_min_pm) / 1000.0,
             max_brightness_frac: f64::from(self.cfg_max_pm) / 1000.0,
-            bias,
+            bias: f64::from(self.cfg_bias_pm) / 1000.0,
+            curve: crate::Curve::from_percents(self.cfg_curve),
             ..crate::Config::default()
         };
-        let (plain, biased) = (cfg(1.0), cfg(f64::from(self.cfg_bias_pm) / 1000.0));
-        let ambient = f64::from(self.ambient);
-        Ranges {
-            black_before: crate::target_fraction(ambient, 0.0, &plain),
-            black_after: crate::target_fraction(ambient, 0.0, &biased),
-            white_before: crate::target_fraction(ambient, 255.0, &plain),
-            white_after: crate::target_fraction(ambient, 255.0, &biased),
-        }
+        let at = |content| crate::target_fraction(f64::from(self.ambient), content, &cfg);
+        (at(255.0), at(0.0))
+    }
+
+    /// The brightness range in settings then, lower end first.
+    pub fn limits(&self) -> (f64, f64) {
+        let (a, b) = (f64::from(self.cfg_min_pm) / 1000.0, f64::from(self.cfg_max_pm) / 1000.0);
+        (a.min(b), a.max(b))
     }
 
     pub fn target_frac(&self) -> f64 {
@@ -398,6 +403,9 @@ fn encode_payload(samples: &[Sample]) -> Vec<u8> {
             prev = v;
         }
     }
+    for percent in samples[0].cfg_curve {
+        put_varint(&mut out, u64::from(percent));
+    }
     out
 }
 
@@ -431,6 +439,12 @@ fn decode_payload(payload: &[u8]) -> Option<Vec<Sample>> {
             col.push(prev);
         }
     }
+    // Blocks from before the curve could be drawn have fewer values here.
+    let trailing: Vec<u64> = std::iter::from_fn(|| c.varint()).collect();
+    let cfg_curve = match trailing[..] {
+        [a, b, c, d] => [a, b, c, d].map(|v| v.min(100) as u8),
+        _ => crate::Curve::STRAIGHT.percents(),
+    };
     (0..n)
         .map(|i| {
             Some(Sample {
@@ -443,6 +457,7 @@ fn decode_payload(payload: &[u8]) -> Option<Vec<Sample>> {
                 cfg_min_pm,
                 cfg_max_pm,
                 cfg_bias_pm,
+                cfg_curve,
             })
         })
         .collect()
@@ -652,8 +667,8 @@ impl Logger {
             ring.push(&s);
         }
         let same_block = |a: &Sample| {
-            (a.max, a.cfg_min_pm, a.cfg_max_pm, a.cfg_bias_pm)
-                == (s.max, s.cfg_min_pm, s.cfg_max_pm, s.cfg_bias_pm)
+            (a.max, a.cfg_min_pm, a.cfg_max_pm, a.cfg_bias_pm, a.cfg_curve)
+                == (s.max, s.cfg_min_pm, s.cfg_max_pm, s.cfg_bias_pm, s.cfg_curve)
         };
         if self.buf.last().is_some_and(|last| !same_block(last)) {
             self.flush();
@@ -937,6 +952,7 @@ mod tests {
             cfg_min_pm: 500,
             cfg_max_pm: 1000,
             cfg_bias_pm: 900,
+            cfg_curve: [33, 33, 67, 67],
         }
     }
 
@@ -975,7 +991,8 @@ mod tests {
         assert!(decode_payload(&[]).is_none());
         assert!(decode_payload(&[0xff; 12]).is_none());
         let good = encode_payload(&(0..10).map(sample).collect::<Vec<_>>());
-        assert!(decode_payload(&good[..good.len() - 3]).is_none());
+        // The curve values at the end are optional, so cut past them.
+        assert!(decode_payload(&good[..good.len() - 7]).is_none());
     }
 
     #[test]
@@ -1070,15 +1087,15 @@ mod tests {
     }
 
     #[test]
-    fn ranges_match_the_status_bar_figures() {
-        // Ambient 98, range 50–100%, bias 0.9: the status bar showed
-        // "100–90%" for all-black content and "69–62%" for all-white.
+    fn the_range_matches_the_status_bar_figures() {
+        // Ambient 98, range 50–100%, bias 0.9, straight curve: all-black content
+        // stays at the maximum, and the bias pulls all-white a little below the
+        // straight line.
         let s = Sample { ambient: 98, ..sample(0) };
-        let r = s.ranges();
-        assert_eq!((r.black_before * 100.0).round(), 100.0);
-        assert_eq!((r.black_after * 100.0).round(), 90.0);
-        assert_eq!((r.white_before * 100.0).round(), 69.0);
-        assert_eq!((r.white_after * 100.0).round(), 62.0);
+        let (white, black) = s.range();
+        assert_eq!((black * 100.0).round(), 100.0);
+        assert_eq!((white * 100.0).round(), 68.0);
+        assert_eq!(s.limits(), (0.5, 1.0));
     }
 
     #[test]
@@ -1145,7 +1162,7 @@ mod tests {
     #[test]
     fn setting_values_format_like_the_window() {
         assert_eq!(format_setting_value("bias", "0.8999999761581421"), "0.90");
-        assert_eq!(format_setting_value("ac_interval_ms", "5000"), "5 s");
+        assert_eq!(format_setting_value("ac_interval_ms", "5000"), "5s");
         assert_eq!(format_setting_value("enabled", "false"), "off");
         assert_eq!(format_setting_value("resume_pct", "30"), "30%");
     }

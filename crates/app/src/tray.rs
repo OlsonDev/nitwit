@@ -16,9 +16,9 @@ use nitwit_common::Config;
 use crate::modifiers;
 
 /// Bias range for the right-click "Bias" submenu — matches the app window's
-/// bias slider (0.2..=1.5, 1.0 = normal).
+/// bias slider (0.2..=1.8, 1.0 = the curve as drawn).
 const BIAS_MIN: f64 = 0.2;
-const BIAS_MAX: f64 = 1.5;
+const BIAS_MAX: f64 = 1.8;
 /// Coarse step for the "jump far" values at both ends of the range.
 const BIAS_COARSE_STEP: f64 = 0.1;
 /// Fine step for the handful of values clustered close to the current bias.
@@ -204,7 +204,9 @@ impl Tray for NitwitTray {
 /// Sets `bias` to an absolute value, clamped and rounded to the scroll grid
 /// (plain float arithmetic would otherwise drift, e.g. 0.30000000000000004).
 fn set_bias(this: &mut NitwitTray, value: f64) {
-    let rounded = (value / BIAS_SCROLL_STEP).round() * BIAS_SCROLL_STEP;
+    // Dividing by the inverse step leaves 0.94, not 0.9400000000000001.
+    let per_unit = (1.0 / BIAS_SCROLL_STEP).round();
+    let rounded = (value * per_unit).round() / per_unit;
     this.config.bias = rounded.clamp(BIAS_MIN, BIAS_MAX);
     save(&this.config);
 }
