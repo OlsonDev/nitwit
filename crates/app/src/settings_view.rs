@@ -206,6 +206,9 @@ pub struct SettingsView {
     match_switch_thumb_to_slider: Rc<Cell<bool>>,
 
     pub(crate) curve: crate::curve_view::CurveState,
+    /// The end of the brightness range the mouse is holding, so the graph can
+    /// mark that end's label.
+    pub(crate) held_range_end: Option<RangeEnd>,
     /// Whether the bias slider's last first click was on its thumb.
     bias_thumb_pressed: bool,
     /// Where the curve graph gets the latest reading while "Captured
@@ -314,12 +317,14 @@ impl SettingsView {
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe(&brightness_range, |this, _state, event, cx| {
-            if let SliderEvent::Release(v) = event {
-                this.config.min_brightness_frac = v.start() as f64 / 100.0;
-                this.config.max_brightness_frac = v.end() as f64 / 100.0;
+            // The graph and status bar follow the drag; only letting go saves.
+            let (SliderEvent::Change(v) | SliderEvent::Release(v)) = event;
+            this.config.min_brightness_frac = v.start() as f64 / 100.0;
+            this.config.max_brightness_frac = v.end() as f64 / 100.0;
+            if matches!(event, SliderEvent::Release(_)) {
                 this.save_config();
-                cx.notify();
             }
+            cx.notify();
         }));
         subscriptions.push(cx.subscribe(&bias, |this, _state, event, cx| {
             // The graph follows the drag; only letting go saves.
@@ -520,6 +525,7 @@ impl SettingsView {
             use_titlebar_bg: saved_prefs.use_titlebar_bg,
             match_switch_thumb_to_slider,
             curve: Default::default(),
+            held_range_end: None,
             bias_thumb_pressed: false,
             ring: LiveRing::open().ok(),
             ring_reading: None,
@@ -1549,6 +1555,7 @@ fn range_thumb(
     focus: &FocusHandle,
     focused: bool,
     colors: &RangeColors,
+    view: Entity<SettingsView>,
 ) -> impl IntoElement {
     let RangeColors {
         bar: bar_color,
@@ -1573,6 +1580,17 @@ fn range_thumb(
         .h(RANGE_THUMB_SIZE)
         .p(px(1.0))
         .capture_any_mouse_down(move |_, window, cx| window.focus(&click_focus, cx))
+        // At either end of the track half the thumb hangs past it, where the
+        // track doesn't see the press.
+        .capture_any_mouse_down(move |event, _, cx| {
+            if event.button == MouseButton::Left {
+                let end = if start { RangeEnd::Min } else { RangeEnd::Max };
+                view.update(cx, |view, cx| {
+                    view.held_range_end = Some(end);
+                    cx.notify();
+                });
+            }
+        })
         .on_key_down(move |event, window, cx| {
             if event.keystroke.modifiers.modified() {
                 return;
@@ -1615,6 +1633,13 @@ fn range_thumb(
 /// of our two external handles a click should focus (see `range_slider`'s
 /// own extra `on_mouse_down`), so the ring shows up for a drag started
 /// anywhere on the track, not just one started exactly on a thumb.
+/// An end of the brightness range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RangeEnd {
+    Min,
+    Max,
+}
+
 fn range_track_nearer_start(
     bounds: Bounds<Pixels>,
     start_pct: f32,
@@ -1647,6 +1672,13 @@ fn range_slider(
     let start_focused = start_focus.is_focused(window);
     let end_focused = end_focus.is_focused(window);
 
+    let release = window.listener_for(&cx.entity(), |view, _: &MouseUpEvent, _, cx| {
+        view.held_range_end = None;
+        cx.notify();
+    });
+    let release = Rc::new(release);
+    let release_outside = Rc::clone(&release);
+
     SliderTrack::new(state)
         .axis(Axis::Horizontal)
         .flex_1()
@@ -1668,6 +1700,26 @@ fn range_slider(
             MouseButton::Left,
             window.listener_for(state, |state, _, _, cx| state.handle_release(cx)),
         )
+        .on_mouse_up(MouseButton::Left, move |e, window, cx| release(e, window, cx))
+        .on_mouse_up_out(MouseButton::Left, move |e, window, cx| release_outside(e, window, cx))
+        // On the way down, as a thumb stops the press from coming back up.
+        .capture_any_mouse_down({
+            let state = state.clone();
+            let view = cx.entity();
+            move |event, _, cx| {
+                if event.button != MouseButton::Left {
+                    return;
+                }
+                let s = state.read(cx);
+                let (bounds, percentage) = (s.bounds(), s.percentage());
+                let nearer_start =
+                    range_track_nearer_start(bounds, percentage.start, percentage.end, event.position);
+                view.update(cx, |view, cx| {
+                    view.held_range_end = Some(if nearer_start { RangeEnd::Min } else { RangeEnd::Max });
+                    cx.notify();
+                });
+            }
+        })
         // In *addition* to `SliderTrack`'s own built-in mouse-down (which
         // jumps the nearer thumb to the click) — multiple `on_mouse_down`
         // handlers on one element all fire, they don't replace each other
@@ -1727,6 +1779,7 @@ fn range_slider(
             start_focus,
             start_focused,
             &colors,
+            cx.entity(),
         ))
         .child(range_thumb(
             state,
@@ -1735,6 +1788,7 @@ fn range_slider(
             end_focus,
             end_focused,
             &colors,
+            cx.entity(),
         ))
 }
 

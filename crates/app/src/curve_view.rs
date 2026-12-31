@@ -17,7 +17,7 @@ use gpui_kit::*;
 
 use nitwit_common::{dimming, dimming_curve, discomfort, Curve};
 
-use crate::settings_view::SettingsView;
+use crate::settings_view::{RangeEnd, SettingsView};
 
 pub(crate) const PLOT_HEIGHT: Pixels = px(240.0);
 /// The title row above the plot, and the space under it.
@@ -219,6 +219,14 @@ impl SettingsView {
 
         let percent = |v: f64| format!("{:.0}%", v * 100.0);
         let target = now.map(|d| high - dimming(d, drawn, bias) * (high - low));
+        // The end being adjusted stands out, tying the axis to its thumb.
+        let marked = if theme.mode.is_dark() { white() } else { black() };
+        let held = self.held_range_end;
+        let axis_label = |text: String, end: RangeEnd| {
+            div()
+                .when(held == Some(end), |label| label.text_color(marked))
+                .child(text)
+        };
         let y_labels = div()
             .w(AXIS_WIDTH)
             .h_full()
@@ -232,8 +240,8 @@ impl SettingsView {
             // A wide font spills into the margin rather than wrapping.
             .whitespace_nowrap()
             .text_color(muted)
-            .child(percent(high))
-            .child(percent(low));
+            .child(axis_label(percent(high), RangeEnd::Max))
+            .child(axis_label(percent(low), RangeEnd::Min));
         // Laid over the canvas, inset like the plotted square, so fractions of
         // it are graph coordinates.
         let marker = now.zip(target).map(|(d, target)| {
