@@ -98,14 +98,6 @@ The choices are remembered between launches.
   <img src="assets/screenshots/appearance.avif" alt="Opening Appearance on the System theme, trying several themes, turning on the titlebar background color, picking a custom font and going back, then comparing the Enabled and Color switches before and after making theme switches look like sliders" width="600" />
 </p>
 
-<p align="center">
-  <img src="assets/screenshots/theme-picker.png" alt="The Appearance sheet on its Theme tab, with both switches on and Hybrid Dark selected" width="600" />
-</p>
-
-<p align="center">
-  <img src="assets/screenshots/fonts-picker.png" alt="The Fonts tab set to Custom, with the Interface and Monospace choices, a search box and the installed families" width="600" />
-</p>
-
 ### The tray
 
 A tray icon (part of [`nitwit-app`](crates/app)) sits alongside the other system
@@ -130,8 +122,6 @@ scroll adjusts the bias.
 
 <p align="center">
   <img src="assets/screenshots/tray-tooltip.png" alt="The Nitwit tooltip above its tray icon, a gradient-filled lightbulb-with-a-brain: Enabled, Bias 1.00 and Brightness range 50–100%, then in gray what Scroll, Ctrl + Scroll and Alt + Scroll adjust" width="300" />
-</p>
-<p align="center">
   <img src="assets/screenshots/tray-menu.png" alt="Right-clicking the tray icon opens a menu with Open Nitwit, the current bias, Reset to default, and Brighter/Dimmer submenus of quick jump targets — Dimmer is expanded here" width="320" />
 </p>
 
