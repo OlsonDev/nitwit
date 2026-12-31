@@ -7,7 +7,7 @@ screen-brightness balance a dedicated ambient light sensor would, since this
 laptop doesn't have one.
 
 <p align="center">
-  <img src="assets/screenshots/app-window.png" alt="The Brightness tab: an Enabled switch and Appearance button, the Brighten over and Brightness range sliders, the response curve with its two control points and the Bias slider, the webcam and screen-content mip-chain thumbnails, and a status bar with the daemon state, brightness range, readings and current and target brightness" width="600" />
+  <img src="assets/screenshots/brightness.avif" alt="The Brightness tab being adjusted: the Brighten over and Brightness range sliders, the response curve with the target on it, Straight, the two curve handles, the Bias slider and its double-click reset, and the Color switch for the webcam and screen thumbnails, with the target in the status bar changing color while the screen catches up" width="600" />
 </p>
 
 ### The status bar
@@ -123,8 +123,7 @@ Plasma's legacy X11 app support is set not to pass modifier keys on, every
 scroll adjusts the bias.
 
 <p align="center">
-  <img src="assets/screenshots/tray-tooltip.png" alt="The Nitwit tooltip above its tray icon, a gradient-filled lightbulb-with-a-brain: Enabled, Bias 1.00 and Brightness range 50–100%, then in gray what Scroll, Ctrl + Scroll and Alt + Scroll adjust" width="300" />
-  <img src="assets/screenshots/tray-menu.png" alt="Right-clicking the tray icon opens a menu with Open Nitwit, the current bias, Reset to default, and Brighter/Dimmer submenus of quick jump targets — Dimmer is expanded here" width="320" />
+  <img src="assets/screenshots/tray.avif" alt="The Nitwit icon in the system tray: its tooltip as scrolling changes the bias, then the maximum brightness with Ctrl held and the minimum with Alt held, the number and line that apply lighting up each time, followed by the right-click menu with its Brighter and Dimmer submenus and Open Nitwit" width="370" />
 </p>
 
 ## The problem
