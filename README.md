@@ -100,12 +100,14 @@ The choices are remembered between launches.
 
 ### The tray
 
-A tray icon (part of [`nitwit-app`](crates/app)) sits alongside the other system
-tray icons for quick control without opening the full window. Hover it to see
-whether Nitwit is enabled, the bias, the brightness range and what scrolling
-does. Left-click it to open the window, or right-click for Enabled and quick
-bias jumps in either direction. An open window follows along with whatever you
-change from the tray.
+A tray icon (part of [`nitwit-app`](crates/app)) sits alongside the other
+system tray icons for quick control without opening the full window. Hover it
+to see whether Nitwit is enabled, the bias, the brightness range and what
+scrolling does. What a scroll would change right now is bold, and its line of
+the list is lit; holding Ctrl or Alt moves both, and holding the two together
+lights nothing. Left-click it to open the window, or right-click for Enabled
+and quick bias jumps in either direction. An open window follows along with
+whatever you change from the tray.
 
 | Over the tray icon | Adjusts | Per wheel notch |
 |---|---|---|
@@ -113,8 +115,8 @@ change from the tray.
 | Ctrl + Scroll | Maximum brightness | 1% |
 | Alt + Scroll | Minimum brightness | 1% |
 
-While Nitwit is disabled the tooltip just says so, and scrolling changes
-nothing.
+With Ctrl and Alt both held, scrolling changes nothing. While Nitwit is
+disabled the tooltip just says so, and scrolling changes nothing then either.
 
 The tray protocol doesn't say which keys are held, so Nitwit asks XWayland. If
 Plasma's legacy X11 app support is set not to pass modifier keys on, every

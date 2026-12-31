@@ -13,7 +13,7 @@ use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
 use ksni::{Icon, MenuItem, ToolTip, Tray};
 use nitwit_common::Config;
 
-use crate::modifiers;
+use crate::modifiers::{self, Modifiers};
 
 /// Bias range for the right-click "Bias" submenu — matches the app window's
 /// bias slider (0.2..=1.8, 1.0 = the curve as drawn).
@@ -65,6 +65,8 @@ fn build_icons() -> Vec<Icon> {
 pub struct NitwitTray {
     pub config: Config,
     pub show_tx: Sender<()>,
+    /// The modifiers last seen held, which pick what the tooltip lights up.
+    pub held: Modifiers,
     /// Scroll delta received that hasn't added up to a whole notch yet.
     pub scroll_remainder: i32,
 }
@@ -94,17 +96,35 @@ impl Tray for NitwitTray {
     fn tool_tip(&self) -> ToolTip {
         // Plasma cuts the description off after 8 lines.
         let description = if self.config.enabled {
+            // What a scroll would change now is bold, and its line of the
+            // legend keeps the tooltip's own text color.
+            let target = scroll_target(self.held);
+            let value = |of: ScrollTarget, text: String| {
+                if target == Some(of) {
+                    format!("<b>{text}</b>")
+                } else {
+                    text
+                }
+            };
             let legend = [
-                "Scroll: Bias",
-                "Ctrl + Scroll: Max brightness",
-                "Alt + Scroll: Min brightness",
-            ];
+                (ScrollTarget::Bias, "Scroll: Bias"),
+                (ScrollTarget::Max, "Ctrl + Scroll: Max brightness"),
+                (ScrollTarget::Min, "Alt + Scroll: Min brightness"),
+            ]
+            .map(|(of, line)| {
+                if target == Some(of) {
+                    line.to_string()
+                } else {
+                    format!("<font color='{LEGEND_COLOR}'>{line}</font>")
+                }
+            });
+            let min = format!("{:.0}", self.config.min_brightness_frac * 100.0);
+            let max = format!("{:.0}%", self.config.max_brightness_frac * 100.0);
             format!(
-                "Enabled<br>Bias {:.2}<br>Brightness range {:.0}–{:.0}%<br><br>\
-                 <font color='{LEGEND_COLOR}'>{}</font>",
-                self.config.bias,
-                self.config.min_brightness_frac * 100.0,
-                self.config.max_brightness_frac * 100.0,
+                "Enabled<br>Bias {}<br>Brightness range {}–{}<br><br>{}",
+                value(ScrollTarget::Bias, format!("{:.2}", self.config.bias)),
+                value(ScrollTarget::Min, min),
+                value(ScrollTarget::Max, max),
                 legend.join("<br>")
             )
         } else {
@@ -122,6 +142,7 @@ impl Tray for NitwitTray {
             return;
         }
         let held = modifiers::held();
+        self.held = held;
         // Qt turns Alt+wheel into a horizontal scroll; any other horizontal
         // scroll is ignored.
         if dir.eq_ignore_ascii_case("horizontal") && !held.alt {
@@ -134,11 +155,14 @@ impl Tray for NitwitTray {
             return;
         }
         let notches = f64::from(notches);
+        let Some(target) = scroll_target(held) else {
+            return;
+        };
         let config = &mut self.config;
-        if held.ctrl {
+        if target == ScrollTarget::Max {
             let max = step_percent(config.max_brightness_frac, notches);
             config.max_brightness_frac = max.clamp(config.min_brightness_frac.min(1.0), 1.0);
-        } else if held.alt {
+        } else if target == ScrollTarget::Min {
             let min = step_percent(config.min_brightness_frac, notches);
             config.min_brightness_frac = min.clamp(0.0, config.max_brightness_frac.max(0.0));
         } else {
@@ -198,6 +222,24 @@ impl Tray for NitwitTray {
             }
             .into(),
         ]
+    }
+}
+
+/// What a wheel notch over the icon changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScrollTarget {
+    Bias,
+    Max,
+    Min,
+}
+
+/// `None` with Ctrl and Alt both held, which isn't one of the choices.
+fn scroll_target(held: Modifiers) -> Option<ScrollTarget> {
+    match (held.ctrl, held.alt) {
+        (false, false) => Some(ScrollTarget::Bias),
+        (true, false) => Some(ScrollTarget::Max),
+        (false, true) => Some(ScrollTarget::Min),
+        (true, true) => None,
     }
 }
 

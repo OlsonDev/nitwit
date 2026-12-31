@@ -190,9 +190,17 @@ fn main() {
         config,
         show_tx: show_tx.clone(),
         scroll_remainder: 0,
+        held: Default::default(),
     });
     let tray_handle = tray_service.handle();
+    let held_handle = tray_service.handle();
     tray_service.spawn();
+
+    // The tray isn't told when the pointer is over its icon, so the tooltip
+    // follows the modifiers all the time.
+    modifiers::watch(move |held| {
+        held_handle.update(|tray: &mut tray::NitwitTray| tray.held = held);
+    });
 
     // React to external config changes (e.g. a config edit from somewhere
     // else that also runs `Config::watch`) by refreshing the tray's own
