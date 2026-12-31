@@ -1,4 +1,4 @@
-# <img src="assets/icon.svg" height="32" alt="" /> Nitwit
+# <img src="assets/icon.svg" width="64" height="64" align="absmiddle" alt="" /> Nitwit
 
 A background daemon that dims the laptop screen when the room is dark **and**
 the on-screen content is bright/white — the "a white webpage just blasted my
