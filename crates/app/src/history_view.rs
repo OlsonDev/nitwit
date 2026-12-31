@@ -826,6 +826,8 @@ impl SettingsView {
             .items_end()
             .pr_1p5()
             .text_xs()
+            // A wide font spills into the margin rather than wrapping.
+            .whitespace_nowrap()
             .text_color(theme.muted_foreground)
             .children(["100%", "75%", "50%", "25%", "0%"]);
         let x_ticks: Vec<String> = if h.span != Span::Day {

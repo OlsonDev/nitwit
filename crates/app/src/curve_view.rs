@@ -229,6 +229,8 @@ impl SettingsView {
             .items_end()
             .pr_1()
             .text_xs()
+            // A wide font spills into the margin rather than wrapping.
+            .whitespace_nowrap()
             .text_color(muted)
             .child(percent(high))
             .child(percent(low));
