@@ -7,7 +7,7 @@ screen-brightness balance a dedicated ambient light sensor would, since this
 laptop doesn't have one.
 
 <p align="center">
-  <img src="assets/screenshots/app-window.png" alt="The settings window, with Settings, History and Logs tabs, an Enabled switch and theme-picker button, brightness-range, bias, smoothing and battery sliders, live webcam and screen-content averaging-pyramid thumbnails, and a status bar showing the daemon state, brightness ranges and current and target brightness" width="600" />
+  <img src="assets/screenshots/app-window.png" alt="The Brightness tab: an Enabled switch and Appearance button, the Brighten over and Brightness range sliders, the response curve with its two control points and the Bias slider, the webcam and screen-content mip-chain thumbnails, and a status bar with the daemon state, brightness range, readings and current and target brightness" width="600" />
 </p>
 
 ### The status bar
@@ -15,23 +15,16 @@ laptop doesn't have one.
 The bar along the bottom of the window shows whether the daemon is running
 (with a button to start or restart it), the range of brightness the
 current light allows, the webcam and screen readings, and the current and target screen
-brightness. Hover the daemon state for what it is and a button to restart it:
+brightness. Hover the daemon state for what it is and a button to restart it.
 
 <p align="center">
-  <img src="assets/screenshots/status-tooltip-daemon.png" alt="Hovering the daemon state shows Daemon running and a Restart the daemon action" width="560" />
+  <img src="assets/screenshots/status-tooltips.avif" alt="The pointer crossing the status bar: the daemon state offers a restart, the brightness range lists what an all-white and an all-black screen would get, and each reading on the right is explained in turn" width="560" />
 </p>
 
-The two zones on the right each have a single tooltip that stays open and
-follows the pointer: it is centered on it, and the line under the pointer gets
-a chevron and the foreground color while the rest are muted. The range is what
-an all-white screen and an all-black one would get in the current light:
-
-<p align="center">
-  <img src="assets/screenshots/status-tooltip-ranges.png" alt="Hovering the brightness range lists what an all-white and an all-black screen would get" width="560" />
-</p>
-<p align="center">
-  <img src="assets/screenshots/status-tooltip-legend.png" alt="Hovering the readings on the right explains each: ambient light from the webcam, screen content luma, current screen brightness and target screen brightness, with the hovered row marked by a chevron" width="560" />
-</p>
+The range and the readings each have a single tooltip that stays open and
+follows the pointer: it is centered on it, and the line under the pointer gets a
+chevron and the foreground color while the rest are muted. The range is what an
+all-white screen and an all-black one would get in the current light.
 
 ### Logs
 
@@ -41,6 +34,10 @@ JSON, and the brightness readings in a compact binary file per day. The Logs
 tab is a feed of the events, newest first, with filter chips for Settings, App
 state and Verbose and an "Errors only" switch. The readings are on the History
 tab.
+
+<p align="center">
+  <img src="assets/screenshots/logs-feed.avif" alt="The Logs tab: turning Verbose on, scrolling back through the entries, then showing errors only" width="600" />
+</p>
 
 ### Devices
 
@@ -53,7 +50,7 @@ how long the panel takes to follow a change of brightness, and Copy all puts the
 whole tab on the clipboard.
 
 <p align="center">
-  <img src="assets/screenshots/logs-feed.png" alt="The Logs tab with every chip on: brightness changes with their webcam and screen readings, a bias change, power and capture events, and errors from Power and Webcam in red" width="600" />
+  <img src="assets/screenshots/devices.avif" alt="The Devices tab scrolled from the screen, through the webcam's settings and table of modes, to performance and battery" width="600" />
 </p>
 
 ### History
@@ -71,22 +68,13 @@ span of the days you have looked at. In a window narrower than 700 px the span
 control becomes a dropdown.
 
 <p align="center">
-  <img src="assets/screenshots/history-graph.png" alt="The History tab showing a day as eight colored lines in Fit day mode, the span control as a button group, the pointer over the graph, and the status bar showing the values at that moment" width="640" />
+  <img src="assets/screenshots/history.avif" alt="The History tab: the Live view sped up, the all-white line hidden and shown from the status bar, the span control stepping through to Fit visited, a few days back, the pointer reading values off the graph, and the span control turning into a dropdown as the window narrows" width="640" />
 </p>
-<p align="center">
-  <img src="assets/screenshots/history-narrow.png" alt="The History tab at the default width, where the span control is a dropdown, showing yesterday in 24 hours mode with gaps where the laptop was asleep" width="600" />
-</p>
+
 On this tab the status bar doubles as the graph's legend: each number with a
 line is tinted in its line's color, clicking it shows or hides the line, and while the
 pointer is over the graph the numbers show that moment's values. Their
-tooltips name the lines and draw a short sample of each:
-
-<p align="center">
-  <img src="assets/screenshots/history-tooltip-ranges.png" alt="Hovering the range on the History tab names the all-white line, with a Toggle footer showing a sample of it" width="560" />
-</p>
-<p align="center">
-  <img src="assets/screenshots/history-tooltip-legend.png" alt="Hovering the readings on the History tab lists the ambient, screen, current and target lines in their colors" width="560" />
-</p>
+tooltips name the lines and draw a short sample of each.
 
 ### Appearance
 
@@ -107,22 +95,15 @@ family is followed, not the size.
 The choices are remembered between launches.
 
 <p align="center">
-  <img src="assets/screenshots/theme-picker.png" alt="The theme picker sheet open beside the settings window, with Hybrid Dark selected" width="600" />
+  <img src="assets/screenshots/appearance.avif" alt="Opening Appearance on the System theme, trying several themes, turning on the titlebar background color, picking a custom font and going back, then comparing the Enabled and Color switches before and after making theme switches look like sliders" width="600" />
 </p>
+
 <p align="center">
-  <img src="assets/screenshots/app-hybrid-dark-default.png" alt="The settings window in Hybrid Dark with the picker closed and both switches off, so the Enabled switch has the theme's grey thumb" width="600" />
+  <img src="assets/screenshots/theme-picker.png" alt="The Appearance sheet on its Theme tab, with both switches on and Hybrid Dark selected" width="600" />
 </p>
+
 <p align="center">
-  <img src="assets/screenshots/theme-picker-switches-like-sliders.png" alt="The theme picker with Theme switches like sliders turned on" width="600" />
-</p>
-<p align="center">
-  <img src="assets/screenshots/app-hybrid-dark.png" alt="The settings window in Hybrid Dark with the picker closed" width="600" />
-</p>
-<p align="center">
-  <img src="assets/screenshots/theme-picker-titlebar-background.png" alt="The theme picker with Use titlebar background color also turned on" width="600" />
-</p>
-<p align="center">
-  <img src="assets/screenshots/app-hybrid-dark-titlebar-background.png" alt="The settings window in Hybrid Dark with the tab bar and status bar using the titlebar color" width="600" />
+  <img src="assets/screenshots/fonts-picker.png" alt="The Fonts tab set to Custom, with the Interface and Monospace choices, a search box and the installed families" width="600" />
 </p>
 
 ### The tray
@@ -212,6 +193,10 @@ every 45 s below a configurable charge, opening the camera for each reading
 unless it is set to stay connected. Below a lower charge, everything pauses
 (screen capture too) until the laptop is on AC. The intervals and charge levels
 are set on the Battery tab.
+
+<p align="center">
+  <img src="assets/screenshots/battery.png" alt="The Battery tab: Keep camera connected, how often to read the webcam on battery and on low battery, where low battery starts, and the charge to pause below" width="600" />
+</p>
 
 Turning **Enabled** off stops the dimming and lets go of both the camera and the
 screen capture.
